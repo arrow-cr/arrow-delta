@@ -1,0 +1,28 @@
+name: arrow-delta
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Pure-Crystal Arrow-native Delta Lake table format (_delta_log ACID commits,
+  optimistic concurrency control, Parquet checkpoints, snapshot time-travel,
+  partition/stats pruning, vacuum, and incremental Arrow::BatchStream scans)
+  under `Arrow::Delta`.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
+  arrow-parquet:
+    github: arrow-cr/arrow-parquet
+    branch: main
+  object-store:
+    github: object-store-cr/object-store
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT
