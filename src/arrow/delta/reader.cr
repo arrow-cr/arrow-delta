@@ -276,7 +276,7 @@ module Arrow
             return caller_ctx
           end
           return nil unless caller_ctx == Fiber::ExecutionContext.default
-          max_workers = Math.min(Fiber::ExecutionContext.default_workers_count, 8)
+          max_workers = Math.min(Fiber::ExecutionContext.default_workers_count, 16)
           return nil if max_workers <= 1
 
           if existing = @@ctx.get(:acquire)
@@ -312,15 +312,26 @@ module Arrow
         kept = Array(AddAction).new(total)
         pruned = 0
         snapshot.active_files.each do |add|
-          stats = if c = cache
-                    c.fetch_stats(add)
-                  elsif raw = add.stats
-                    DeltaFileStats.parse(raw)
-                  else
-                    nil
-                  end
-          if DeltaFilePruner.can_prune?(add, snapshot.schema, predicates, stats)
+          # 1. Fast partition-value pruning before touching stats JSON
+          if !add.partition_values.empty? && DeltaFilePruner.can_prune?(add, snapshot.schema, predicates, nil)
             pruned += 1
+            next
+          end
+
+          # 2. Min/Max JSON stats pruning (cached full stats or zero-alloc byte scanner)
+          if c = cache
+            stats = c.fetch_stats(add)
+            if stats && DeltaFilePruner.can_prune?(add, snapshot.schema, predicates, stats)
+              pruned += 1
+            else
+              kept << add
+            end
+          elsif raw = add.stats
+            if DeltaFilePruner.can_prune_raw_stats?(add, raw, snapshot.schema, predicates)
+              pruned += 1
+            else
+              kept << add
+            end
           else
             kept << add
           end
@@ -618,7 +629,7 @@ module Arrow
           metrics : ReadMetrics?,
           pctx : Fiber::ExecutionContext::Parallel,
         ) : ParallelDeltaBatchStream
-          worker_count = Math.min(active_files.size, Math.min(pctx.capacity, 8))
+          worker_count = Math.min(active_files.size, Math.min(pctx.capacity, 16))
           ch = Channel(Message).new(Math.max(16, worker_count * 2))
           done = WaitGroup.new(worker_count)
           cancelled = Atomic(Bool).new(false)
@@ -1250,7 +1261,15 @@ module Arrow
         metrics : ReadMetrics? = nil,
         parallel : Bool = true,
       ) : Arrow::BatchStream
-        snap = @version ? @snapshot : @log.snapshot(nil, pool: pool)
+        snap = if @version
+                 @snapshot
+               elsif !@log.has_newer_version?(@snapshot.version)
+                 @snapshot
+               else
+                 @snapshot = @log.snapshot(nil, pool: pool)
+                 @schema = @snapshot.schema
+                 @snapshot
+               end
         Reader.scan(
           @log,
           projection: projection,

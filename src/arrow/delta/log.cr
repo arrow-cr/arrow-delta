@@ -68,40 +68,50 @@ module Arrow
       # Ignores checkpoints, `_last_checkpoint`, and auxiliary files.
       def list_versions : Array(Int64)
         entries = list_log_entries
-        versions = Set(Int64).new
+        versions = Array(Int64).new
         entries.each do |entry|
-          base = File.basename(entry)
-          if base.size == 25 && base.ends_with?(".json")
-            stem = base[0, 20]
-            if ver = stem.to_i64?
-              versions << ver if ver >= 0_i64
-            end
+          if ver = parse_json_version(entry)
+            versions << ver
           end
         end
-        versions.to_a.sort!
+        versions.sort!
+        versions.uniq!
+        versions
       end
 
       # Lists all Parquet checkpoint versions present in `_delta_log/` in ascending order.
       def list_checkpoints : Array(Int64)
         entries = list_log_entries
-        versions = Set(Int64).new
+        versions = Array(Int64).new
         entries.each do |entry|
-          base = File.basename(entry)
-          if base.size == 39 && base.ends_with?(".checkpoint.parquet")
-            stem = base[0, 20]
-            if ver = stem.to_i64?
-              versions << ver if ver >= 0_i64
-            end
+          if ver = parse_checkpoint_version(entry)
+            versions << ver
           end
         end
-        versions.to_a.sort!
+        versions.sort!
+        versions.uniq!
+        versions
       end
 
       # Returns the latest committed version, or `-1` if no commits exist yet.
       def latest_version : Int64
-        json_latest = list_versions.last? || -1_i64
-        ckpt_latest = list_checkpoints.last? || -1_i64
-        Math.max(json_latest, ckpt_latest)
+        entries = list_log_entries
+        max_ver = -1_i64
+        entries.each do |entry|
+          if ver = parse_json_version(entry)
+            max_ver = ver if ver > max_ver
+          elsif ver = parse_checkpoint_version(entry)
+            max_ver = ver if ver > max_ver
+          end
+        end
+        max_ver
+      end
+
+      # O(1) check whether any Delta version strictly greater than `version` exists,
+      # avoiding a full directory listing of `_delta_log/` on every live table scan.
+      def has_newer_version?(version : Int64) : Bool
+        next_ver = version + 1_i64
+        @store.exists?(commit_path(next_ver)) || @store.exists?(checkpoint_path(next_ver))
       end
 
       def exists? : Bool
@@ -212,13 +222,30 @@ module Arrow
         version : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : DeltaSnapshot
-        target = version || latest_version
+        json_vers, ckpt_vers = scan_log_versions
+        latest_json = json_vers.last? || -1_i64
+        latest_ckpt = ckpt_vers.last? || -1_i64
+        latest = Math.max(latest_json, latest_ckpt)
+
+        target = version || latest
         if target < 0_i64
           raise Error.new("Delta table at #{@table_path.inspect} has no commits")
         end
 
-        has_target_json = @store.exists?(commit_path(target))
-        ckpt_ver = find_best_checkpoint(target)
+        has_target_json = !json_vers.bsearch_index { |v| v >= target }.try { |i| json_vers[i] == target }.nil? &&
+                          json_vers.bsearch { |v| v >= target } == target
+        ckpt_ver : Int64? = nil
+        if lc = read_last_checkpoint
+          if lc.version <= target && ckpt_vers.bsearch { |v| v >= lc.version } == lc.version
+            ckpt_ver = lc.version
+          end
+        end
+        if ckpt_ver.nil?
+          ckpt_vers.each do |cv|
+            break if cv > target
+            ckpt_ver = cv
+          end
+        end
         has_target_ckpt = ckpt_ver == target
 
         unless has_target_json || has_target_ckpt
@@ -228,7 +255,7 @@ module Arrow
         protocol : ProtocolAction? = nil
         metadata : MetadataAction? = nil
         commit_info : CommitInfo? = nil
-        active = {} of String => AddAction
+        active = Hash(String, AddAction).new
 
         start_ver = 0_i64
         if cv = ckpt_ver
@@ -253,13 +280,25 @@ module Arrow
           end
         end
 
-        if start_ver <= target
-          start_ver.upto(target) do |ver|
-            next unless @store.exists?(commit_path(ver))
-            apply_actions(read_commit(ver), active) do |p, m, ci|
-              protocol = p if p
-              metadata = m if m
-              commit_info = ci if ci
+        if start_ver <= target && !json_vers.empty?
+          start_idx = json_vers.bsearch_index { |v| v >= start_ver }
+          if start_idx
+            end_idx = start_idx
+            while end_idx < json_vers.size && json_vers[end_idx] <= target
+              end_idx += 1
+            end
+
+            read_buf = Bytes.empty
+            i = start_idx
+            while i < end_idx
+              ver = json_vers[i]
+              raw_slice, read_buf = read_commit_bytes_into(ver, read_buf)
+              parse_and_apply_ndjson(raw_slice, active, skip_commit_info: (i + 1 < end_idx)) do |p, m, ci|
+                protocol = p if p
+                metadata = m if m
+                commit_info = ci if ci
+              end
+              i += 1
             end
           end
         end
@@ -328,12 +367,12 @@ module Arrow
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
-        initial_ver = latest_version + 1_i64
-        add = write_data_file(initial_ver, schema, batches, pool, options, partition_values, write_stats)
+        read_ver = latest_version
+        add = write_data_file(read_ver + 1_i64, schema, batches, pool, options, partition_values, write_stats)
 
         attempt = 0
         loop do
-          read_ver = latest_version
+          read_ver = latest_version if attempt > 0
           next_ver = read_ver + 1_i64
 
           actions = [] of DeltaAction
@@ -372,16 +411,16 @@ module Arrow
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
-        initial_ver = latest_version + 1_i64
+        cur = latest_version
         add : AddAction? = if batches.any? { |b| !b.empty? }
-          write_data_file(initial_ver, schema, batches, pool, options, partition_values, write_stats)
+          write_data_file(cur + 1_i64, schema, batches, pool, options, partition_values, write_stats)
         else
           nil
         end
 
         attempt = 0
         loop do
-          cur = latest_version
+          cur = latest_version if attempt > 0
           next_ver = cur + 1_i64
           actions = [] of DeltaAction
 
@@ -582,7 +621,9 @@ module Arrow
                  end
         rel_path = "#{prefix}part-#{ver_hint.to_s.rjust(5, '0')}-#{UUID.random}.parquet"
 
-        parquet_io = IO::Memory.new(65_536)
+        est_rows = batches.sum(&.row_count)
+        init_cap = Math.min(4_194_304, Math.max(65_536, est_rows * Math.max(1, schema.size) * 4))
+        parquet_io = IO::Memory.new(init_cap)
         Arrow::Parquet::Writer.write_batches(batches, schema, parquet_io, pool, options)
         parquet_bytes = parquet_io.to_slice
 
@@ -598,6 +639,123 @@ module Arrow
           partition_values: partition_values.dup,
           stats: stats_json,
         )
+      end
+
+      private def parse_json_version(entry : String) : Int64?
+        slash = entry.rindex('/')
+        start = slash ? slash + 1 : 0
+        len = entry.bytesize - start
+        return nil unless len == 25 && entry.ends_with?(".json")
+        parse_20_digits(entry.to_slice[start, 20])
+      end
+
+      private def parse_checkpoint_version(entry : String) : Int64?
+        slash = entry.rindex('/')
+        start = slash ? slash + 1 : 0
+        len = entry.bytesize - start
+        return nil unless len == 39 && entry.ends_with?(".checkpoint.parquet")
+        parse_20_digits(entry.to_slice[start, 20])
+      end
+
+      private def parse_20_digits(slice : Bytes) : Int64?
+        val = 0_i64
+        20.times do |i|
+          b = slice[i]
+          return nil if b < '0'.ord.to_u8 || b > '9'.ord.to_u8
+          val = val * 10_i64 + (b - '0'.ord.to_u8).to_i64
+        end
+        val
+      end
+
+      private def scan_log_versions : {Array(Int64), Array(Int64)}
+        entries = list_log_entries
+        json_vers = Array(Int64).new(entries.size)
+        ckpt_vers = Array(Int64).new
+        entries.each do |entry|
+          if ver = parse_json_version(entry)
+            json_vers << ver
+          elsif ver = parse_checkpoint_version(entry)
+            ckpt_vers << ver
+          end
+        end
+        json_vers.sort!
+        json_vers.uniq!
+        ckpt_vers.sort!
+        ckpt_vers.uniq!
+        {json_vers, ckpt_vers}
+      end
+
+      private def read_commit_bytes_into(version : Int64, buf : Bytes) : {Bytes, Bytes}
+        path = commit_path(version)
+        {% if flag?(:unix) %}
+          if (ls = @store).is_a?(::ObjectStore::LocalObjectStore) && !ls.io_pool_active?
+            fs_path = ls.resolve(path)
+            fd = LibC.open(fs_path, LibC::O_RDONLY)
+            if fd < 0
+              if Errno.value == Errno::ENOENT
+                raise ::ObjectStore::NotFoundError.new("Object not found in LocalObjectStore: #{path.inspect}")
+              end
+              raise File::Error.from_errno("Error opening file", file: fs_path)
+            end
+            begin
+              if LibC.fstat(fd, out st) != 0
+                raise File::Error.from_errno("Error stating file", file: fs_path)
+              end
+              sz = st.st_size.to_i32
+              return {Bytes.empty, buf} if sz <= 0
+              if buf.size < sz
+                buf = Bytes.new(Math.max(sz, Math.max(8192, buf.size * 2)))
+              end
+              ptr = buf.to_unsafe
+              total = 0
+              while total < sz
+                n = LibC.read(fd, (ptr + total).as(Void*), (sz - total).to_u64)
+                if n < 0
+                  next if Errno.value == Errno::EINTR
+                  raise File::Error.from_errno("Error reading file", file: fs_path)
+                end
+                break if n == 0
+                total += n.to_i32
+              end
+              return {buf[0, total], buf}
+            ensure
+              LibC.close(fd)
+            end
+          end
+        {% end %}
+        {@store.get(path), buf}
+      end
+
+      private def parse_and_apply_ndjson(
+        raw : Bytes,
+        active : Hash(String, AddAction),
+        skip_commit_info : Bool = false,
+        &
+      ) : Nil
+        ptr = raw.to_unsafe
+        len = raw.size
+        pos = 0
+        while pos < len
+          nl_ptr = LibC.memchr((ptr + pos).as(Void*), '\n'.ord, (len - pos).to_u64)
+          line_end = nl_ptr ? (nl_ptr.as(Pointer(UInt8)) - ptr).to_i32 : len
+          line_slice = raw[pos, line_end - pos]
+          pos = line_end + 1
+
+          if action = DeltaAction.parse_line_bytes(line_slice, skip_commit_info: skip_commit_info)
+            case action
+            when ProtocolAction
+              yield action, nil, nil
+            when MetadataAction
+              yield nil, action, nil
+            when CommitInfo
+              yield nil, nil, action
+            when AddAction
+              active[action.path] = action
+            when RemoveAction
+              active.delete(action.path)
+            end
+          end
+        end
       end
 
       private def list_log_entries : Array(String)
