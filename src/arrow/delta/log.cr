@@ -695,11 +695,11 @@ module Arrow
               if Errno.value == Errno::ENOENT
                 raise ::ObjectStore::NotFoundError.new("Object not found in LocalObjectStore: #{path.inspect}")
               end
-              raise File::Error.from_errno("Error opening file", file: fs_path)
+              raise ::File::Error.from_errno("Error opening file", file: fs_path)
             end
             begin
               if LibC.fstat(fd, out st) != 0
-                raise File::Error.from_errno("Error stating file", file: fs_path)
+                raise ::File::Error.from_errno("Error stating file", file: fs_path)
               end
               sz = st.st_size.to_i32
               return {Bytes.empty, buf} if sz <= 0
@@ -712,7 +712,7 @@ module Arrow
                 n = LibC.read(fd, (ptr + total).as(Void*), (sz - total).to_u64)
                 if n < 0
                   next if Errno.value == Errno::EINTR
-                  raise File::Error.from_errno("Error reading file", file: fs_path)
+                  raise ::File::Error.from_errno("Error reading file", file: fs_path)
                 end
                 break if n == 0
                 total += n.to_i32

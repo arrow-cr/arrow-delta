@@ -1,6 +1,9 @@
 require "arrow-array"
 require "arrow-select"
+require "arrow-predicate"
+require "arrow-stats"
 require "arrow-parquet"
+require "arrow-dataset"
 require "object-store"
 
 require "./arrow/delta/errors"

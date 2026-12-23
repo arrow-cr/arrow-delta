@@ -1,15 +1,16 @@
 require "json"
-require "arrow-parquet"
+require "arrow-predicate"
+require "arrow-stats"
 require "./actions"
 
 module Arrow
   module Delta
-    # Reuse `Arrow::Parquet::RowGroupPredicate` directly so a single predicate
-    # tree prunes both Delta files (via partition values & JSON stats) and
-    # Parquet row groups (via min/max statistics & Split-Block Bloom Filters).
-    alias FilePredicate = Arrow::Parquet::RowGroupPredicate
-    alias PredicateOp = Arrow::Parquet::PredicateOp
-    alias PredicateValue = Arrow::Parquet::PredicateValue
+    # Reuse canonical `Arrow::Predicate` directly so a single predicate tree
+    # prunes both Delta files (via partition values & JSON stats) and Parquet
+    # row groups (via min/max statistics & Split-Block Bloom Filters).
+    alias FilePredicate = Arrow::Predicate
+    alias PredicateOp = Arrow::PredicateOp
+    alias PredicateValue = Arrow::PredicateValue
 
     # Parsed per-file statistics from a Delta `add.stats` JSON payload.
     struct DeltaFileStats
@@ -78,64 +79,6 @@ module Arrow
         nil
       end
 
-      # Fast targeted stats parser used during uncached file pruning: only reads
-      # `minValues`/`maxValues` for `target_columns`, skipping `nullCount` and
-      # all unreferenced columns without allocating `JSON::Any` for skipped fields.
-      protected def self.parse_for_columns(raw : String, target_columns : Set(String)) : DeltaFileStats?
-        return nil if target_columns.empty?
-        parser = JSON::PullParser.new(raw)
-        return nil unless parser.kind.begin_object?
-
-        mins : Hash(String, JSON::Any)? = nil
-        maxs : Hash(String, JSON::Any)? = nil
-
-        parser.read_object do |key|
-          case key
-          when "minValues"
-            if parser.kind.begin_object?
-              map = Hash(String, JSON::Any).new(initial_capacity: target_columns.size)
-              parser.read_object do |col|
-                if target_columns.includes?(col)
-                  if val = read_json_scalar(parser)
-                    map[col] = val
-                  end
-                else
-                  parser.skip
-                end
-              end
-              mins = map
-            else
-              parser.skip
-            end
-          when "maxValues"
-            if parser.kind.begin_object?
-              map = Hash(String, JSON::Any).new(initial_capacity: target_columns.size)
-              parser.read_object do |col|
-                if target_columns.includes?(col)
-                  if val = read_json_scalar(parser)
-                    map[col] = val
-                  end
-                else
-                  parser.skip
-                end
-              end
-              maxs = map
-            else
-              parser.skip
-            end
-          else
-            parser.skip
-          end
-        end
-
-        m_min = mins || {} of String => JSON::Any
-        m_max = maxs || {} of String => JSON::Any
-        return nil if m_min.empty? && m_max.empty?
-        new(m_min, m_max, nil, {} of String => Int64)
-      rescue JSON::ParseException
-        nil
-      end
-
       private def self.read_scalar_map(parser : JSON::PullParser) : Hash(String, JSON::Any)
         map = Hash(String, JSON::Any).new
         parser.read_object do |col|
@@ -193,399 +136,260 @@ module Arrow
         end
       end
 
-      @[AlwaysInline]
-      private def self.compare_raw_bytes(p1 : Pointer(UInt8), l1 : Int32, p2 : Pointer(UInt8), l2 : Int32) : Int32
-        min_len = l1 < l2 ? l1 : l2
-        if min_len > 0
-          b1 = p1[0]
-          b2 = p2[0]
-          return b1.to_i32 - b2.to_i32 if b1 != b2
-          if min_len > 1
-            c = Arrow::AlignedLibC.memcmp((p1 + 1).as(Void*), (p2 + 1).as(Void*), (min_len - 1).to_u64)
-            return c if c != 0
+      # Converts this Delta JSON stats payload into `Arrow::Stats::ColumnStats`
+      # entries keyed by column name (optionally restricted to `only_columns`).
+      def to_column_stats(
+        schema : Arrow::Schema,
+        only_columns : Set(String)? = nil,
+      ) : Hash(String, Arrow::Stats::ColumnStats)
+        cap = only_columns ? only_columns.size : schema.size
+        cols = Hash(String, Arrow::Stats::ColumnStats).new(initial_capacity: cap)
+        nr = @num_records
+
+        if target = only_columns
+          target.each do |col_name|
+            idx = schema.index_of?(col_name)
+            next unless idx
+            if cs = build_column_stats(col_name, schema[idx].data_type, nr)
+              cols[col_name] = cs
+            end
+          end
+        else
+          schema.fields.each do |field|
+            if cs = build_column_stats(field.name, field.data_type, nr)
+              cols[field.name] = cs
+            end
           end
         end
-        l1 <=> l2
+
+        cols
+      end
+
+      private def build_column_stats(
+        col_name : String,
+        dt : Arrow::DataType,
+        num_records : Int64?,
+      ) : Arrow::Stats::ColumnStats?
+        has_nc = @null_count.has_key?(col_name)
+        lo = json_to_predicate_value(@min_values[col_name]?, dt)
+        hi = json_to_predicate_value(@max_values[col_name]?, dt)
+        return nil if !has_nc && (lo.nil? || hi.nil?)
+
+        # Preserve soundness when Delta JSON omits nullCount: if bounds exist, at
+        # least one row is non-null (so null_count == 0 when num_records == 1;
+        # otherwise null_count = 1 prevents unsound IS NULL or all-null pruning).
+        nc = if has_nc
+               @null_count[col_name]
+             elsif num_records == 1_i64
+               0_i64
+             else
+               1_i64
+             end
+        Arrow::Stats::ColumnStats.new(null_count: nc, min: lo, max: hi)
+      end
+
+      private def json_to_predicate_value(any : JSON::Any?, dt : Arrow::DataType) : PredicateValue
+        return nil if any.nil? || any.raw.nil?
+        case dt.kind
+        when .int8?, .int16?, .int32?, .int64?, .timestamp?, .duration?
+          any.as_i64?
+        when .date32?
+          if iv = any.as_i64?
+            iv >= Int32::MIN && iv <= Int32::MAX ? iv.to_i32 : iv
+          elsif sv = any.as_s?
+            Arrow::Predicate.parse_partition_value(sv, dt)
+          end
+        when .uint8?, .uint16?, .uint32?, .uint64?
+          if iv = any.as_i64?
+            iv >= 0_i64 ? iv.to_u64 : nil
+          end
+        when .float32?, .float64?
+          if fv = any.as_f?
+            fv.nan? ? nil : fv
+          elsif iv = any.as_i64?
+            iv.to_f64
+          end
+        when .boolean?
+          any.as_bool?
+        when .utf8_view?
+          any.as_s?
+        when .decimal128?
+          if sv = any.as_s?
+            Arrow::Predicate.parse_partition_value(sv, dt)
+          elsif iv = any.as_i64?
+            iv.to_i128
+          end
+        else
+          nil
+        end
       end
 
       # Computes standard Delta JSON statistics (`numRecords`, `minValues`,
-      # `maxValues`, `nullCount`) directly from `batches` with zero `MemoryPool`
-      # allocations and zero per-row heap allocations.
+      # `maxValues`, `nullCount`) directly from `batches` by delegating to
+      # `Arrow::Stats::Collector.collect` (zero `MemoryPool` allocations and
+      # zero per-row heap allocations).
       def self.from_batches(schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : DeltaFileStats
-        total_rows = 0_i64
-        batches.each { |b| total_rows += b.row_count.to_i64 }
-
+        table_stats = Arrow::Stats::Collector.collect(schema, batches)
         mins = Hash(String, JSON::Any).new(initial_capacity: schema.size)
         maxs = Hash(String, JSON::Any).new(initial_capacity: schema.size)
         nulls = Hash(String, Int64).new(initial_capacity: schema.size)
 
-        schema.fields.each_with_index do |field, col_idx|
-          col_nulls = 0_i64
+        schema.fields.each do |field|
+          cs = table_stats[field.name]
+          nulls[field.name] = cs.null_count
+          next unless cs.has_bounds?
+
           case field.data_type.kind
           when .int8?, .int16?, .int32?, .int64?, .date32?, .timestamp?, .duration?
-            has_v = false
-            lo = 0_i64
-            hi = 0_i64
-            batches.each do |batch|
-              rows = batch.row_count
-              next if rows == 0
-              col = batch[col_idx]
-              sel = batch.selection
-              has_nulls = !col.validity.nil? && col.null_count > 0
-              mn, mx, found, nc = case col
-                                  when Arrow::Int64Array then scan_int_col(col, rows, sel, has_nulls)
-                                  when Arrow::Int32Array then scan_int_col(col, rows, sel, has_nulls)
-                                  when Arrow::Int16Array then scan_int_col(col, rows, sel, has_nulls)
-                                  when Arrow::Int8Array  then scan_int_col(col, rows, sel, has_nulls)
-                                  else                        {0_i64, 0_i64, false, 0_i64}
-                                  end
-              col_nulls += nc
-              if found
-                if !has_v
-                  lo = mn; hi = mx; has_v = true
-                else
-                  lo = mn if mn < lo
-                  hi = mx if mx > hi
-                end
-              end
-            end
-            if has_v
-              mins[field.name] = JSON::Any.new(lo)
-              maxs[field.name] = JSON::Any.new(hi)
+            if (lo = to_json_int(cs.min)) && (hi = to_json_int(cs.max))
+              mins[field.name] = lo
+              maxs[field.name] = hi
             end
           when .uint8?, .uint16?, .uint32?, .uint64?
-            has_v = false
-            lo_u = 0_u64
-            hi_u = 0_u64
-            batches.each do |batch|
-              rows = batch.row_count
-              next if rows == 0
-              col = batch[col_idx]
-              sel = batch.selection
-              has_nulls = !col.validity.nil? && col.null_count > 0
-              mn, mx, found, nc = case col
-                                  when Arrow::UInt64Array then scan_uint_col(col, rows, sel, has_nulls)
-                                  when Arrow::UInt32Array then scan_uint_col(col, rows, sel, has_nulls)
-                                  when Arrow::UInt16Array then scan_uint_col(col, rows, sel, has_nulls)
-                                  when Arrow::UInt8Array  then scan_uint_col(col, rows, sel, has_nulls)
-                                  else                         {0_u64, 0_u64, false, 0_i64}
-                                  end
-              col_nulls += nc
-              if found
-                if !has_v
-                  lo_u = mn; hi_u = mx; has_v = true
-                else
-                  lo_u = mn if mn < lo_u
-                  hi_u = mx if mx > hi_u
-                end
-              end
-            end
-            if has_v && lo_u <= Int64::MAX.to_u64 && hi_u <= Int64::MAX.to_u64
-              mins[field.name] = JSON::Any.new(lo_u.to_i64)
-              maxs[field.name] = JSON::Any.new(hi_u.to_i64)
+            if (lo = to_json_uint(cs.min)) && (hi = to_json_uint(cs.max))
+              mins[field.name] = lo
+              maxs[field.name] = hi
             end
           when .float32?, .float64?
-            has_v = false
-            lo_f = 0.0
-            hi_f = 0.0
-            batches.each do |batch|
-              rows = batch.row_count
-              next if rows == 0
-              col = batch[col_idx]
-              sel = batch.selection
-              has_nulls = !col.validity.nil? && col.null_count > 0
-              mn, mx, found, nc = case col
-                                  when Arrow::Float64Array then scan_float_col(col, rows, sel, has_nulls)
-                                  when Arrow::Float32Array then scan_float_col(col, rows, sel, has_nulls)
-                                  else                          {0.0, 0.0, false, 0_i64}
-                                  end
-              col_nulls += nc
-              if found
-                if !has_v
-                  lo_f = mn; hi_f = mx; has_v = true
-                else
-                  lo_f = mn if mn < lo_f
-                  hi_f = mx if mx > hi_f
-                end
-              end
-            end
-            if has_v && lo_f.finite? && hi_f.finite?
-              mins[field.name] = JSON::Any.new(lo_f)
-              maxs[field.name] = JSON::Any.new(hi_f)
+            if (lo = to_json_float(cs.min)) && (hi = to_json_float(cs.max))
+              mins[field.name] = lo
+              maxs[field.name] = hi
             end
           when .boolean?
-            has_t = false
-            has_f = false
-            batches.each do |batch|
-              rows = batch.row_count
-              next if rows == 0
-              col = batch[col_idx].as(Arrow::BooleanArray)
-              sel = batch.selection
-              has_nulls = !col.validity.nil? && col.null_count > 0
-              if sel.nil? && !has_nulls
-                tc = col.true_count
-                has_t = true if tc > 0
-                has_f = true if tc < rows
-              else
-                rows.times do |r|
-                  idx = sel ? sel[r].to_i32 : r
-                  if has_nulls && col.null?(idx)
-                    col_nulls += 1_i64
-                  elsif col.raw_value(idx)
-                    has_t = true
-                  else
-                    has_f = true
-                  end
-                end
-              end
-            end
-            if has_f || has_t
-              mins[field.name] = JSON::Any.new(!has_f)
-              maxs[field.name] = JSON::Any.new(has_t)
+            lo_b = cs.min.as?(Bool)
+            hi_b = cs.max.as?(Bool)
+            if !lo_b.nil? && !hi_b.nil?
+              mins[field.name] = JSON::Any.new(lo_b)
+              maxs[field.name] = JSON::Any.new(hi_b)
             end
           when .utf8_view?
-            lo_s : String? = nil
-            hi_s : String? = nil
-            batches.each do |batch|
-              rows = batch.row_count
-              next if rows == 0
-              col = batch[col_idx].as(Arrow::Utf8ViewArray)
-              sel = batch.selection
-              has_nulls = !col.validity.nil? && col.null_count > 0
-
-              has_v = false
-              min_ptr = Pointer(UInt8).null
-              min_len = 0
-              max_ptr = Pointer(UInt8).null
-              max_len = 0
-              vptr = col.views_ptr
-              buf_ptrs = col.data_buffers.map(&.data_ptr)
-              bptrs = buf_ptrs.to_unsafe
-
-              if sel.nil? && !has_nulls
-                i = 0
-                while i < rows
-                  vp = vptr + i
-                  slen = vp.value.length
-                  src = if slen <= Arrow::StringView::INLINE_MAX_LEN
-                          vp.as(Pointer(UInt8)) + 4
-                        else
-                          bptrs[vp.value.buffer_index] + vp.value.buffer_offset
-                        end
-                  if !has_v
-                    min_ptr = src; min_len = slen
-                    max_ptr = src; max_len = slen
-                    has_v = true
-                  elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
-                    min_ptr = src; min_len = slen
-                  elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
-                    max_ptr = src; max_len = slen
-                  end
-                  i += 1
-                end
-              else
-                rows.times do |r|
-                  idx = sel ? sel[r].to_i32 : r
-                  if has_nulls && col.null?(idx)
-                    col_nulls += 1_i64
-                    next
-                  end
-                  vp = vptr + idx
-                  slen = vp.value.length
-                  src = if slen <= Arrow::StringView::INLINE_MAX_LEN
-                          vp.as(Pointer(UInt8)) + 4
-                        else
-                          bptrs[vp.value.buffer_index] + vp.value.buffer_offset
-                        end
-                  if !has_v
-                    min_ptr = src; min_len = slen
-                    max_ptr = src; max_len = slen
-                    has_v = true
-                  elsif compare_raw_bytes(src, slen, min_ptr, min_len) < 0
-                    min_ptr = src; min_len = slen
-                  elsif compare_raw_bytes(src, slen, max_ptr, max_len) > 0
-                    max_ptr = src; max_len = slen
-                  end
-                end
-              end
-
-              if has_v
-                b_min = String.new(Bytes.new(min_ptr, min_len))
-                b_max = (max_ptr == min_ptr && max_len == min_len) ? b_min : String.new(Bytes.new(max_ptr, max_len))
-                lo_s = b_min if lo_s.nil? || b_min < lo_s
-                hi_s = b_max if hi_s.nil? || b_max > hi_s
-              end
-            end
-            if lo_s && hi_s
+            if (lo_s = cs.min.as?(String)) && (hi_s = cs.max.as?(String))
               mins[field.name] = JSON::Any.new(lo_s)
               maxs[field.name] = JSON::Any.new(hi_s)
             end
-          else
-            batches.each do |batch|
-              col = batch[col_idx]
-              has_nulls = !col.validity.nil? && col.null_count > 0
-              next unless has_nulls
-              sel = batch.selection
-              if sel.nil?
-                col_nulls += col.null_count.to_i64
-              else
-                batch.row_count.times do |r|
-                  col_nulls += 1_i64 if col.null?(sel[r].to_i32)
-                end
-              end
-            end
           end
-          nulls[field.name] = col_nulls
         end
 
-        new(mins, maxs, total_rows, nulls)
+        new(mins, maxs, table_stats.row_count, nulls)
       end
 
-      private def self.scan_int_col(col, rows : Int32, sel : Arrow::SelectionVector?, has_nulls : Bool) : {Int64, Int64, Bool, Int64}
-        ptr = col.values_ptr
-        if sel.nil? && !has_nulls
-          return {0_i64, 0_i64, false, 0_i64} if rows == 0
-          mn = ptr[0].to_i64
-          mx = mn
-          i = 1
-          while i < rows
-            v = ptr[i].to_i64
-            if v < mn
-              mn = v
-            elsif v > mx
-              mx = v
-            end
-            i += 1
-          end
-          return {mn, mx, true, 0_i64}
+      private def self.to_json_int(v : PredicateValue) : JSON::Any?
+        case v
+        when Int8, Int16, Int32, Int64 then JSON::Any.new(v.to_i64)
+        else                                nil
         end
-
-        has_v = false
-        mn = 0_i64
-        mx = 0_i64
-        nc = 0_i64
-        rows.times do |li|
-          pi = sel ? sel[li].to_i32 : li
-          if has_nulls && col.null?(pi)
-            nc += 1_i64
-            next
-          end
-          v = ptr[pi].to_i64
-          if !has_v
-            mn = v; mx = v; has_v = true
-          elsif v < mn
-            mn = v
-          elsif v > mx
-            mx = v
-          end
-        end
-        {mn, mx, has_v, nc}
       end
 
-      private def self.scan_uint_col(col, rows : Int32, sel : Arrow::SelectionVector?, has_nulls : Bool) : {UInt64, UInt64, Bool, Int64}
-        ptr = col.values_ptr
-        if sel.nil? && !has_nulls
-          return {0_u64, 0_u64, false, 0_i64} if rows == 0
-          mn = ptr[0].to_u64
-          mx = mn
-          i = 1
-          while i < rows
-            v = ptr[i].to_u64
-            if v < mn
-              mn = v
-            elsif v > mx
-              mx = v
-            end
-            i += 1
-          end
-          return {mn, mx, true, 0_i64}
+      private def self.to_json_uint(v : PredicateValue) : JSON::Any?
+        case v
+        when UInt8, UInt16, UInt32, UInt64
+          u = v.to_u64
+          u <= Int64::MAX.to_u64 ? JSON::Any.new(u.to_i64) : nil
+        else
+          nil
         end
-
-        has_v = false
-        mn = 0_u64
-        mx = 0_u64
-        nc = 0_i64
-        rows.times do |li|
-          pi = sel ? sel[li].to_i32 : li
-          if has_nulls && col.null?(pi)
-            nc += 1_i64
-            next
-          end
-          v = ptr[pi].to_u64
-          if !has_v
-            mn = v; mx = v; has_v = true
-          elsif v < mn
-            mn = v
-          elsif v > mx
-            mx = v
-          end
-        end
-        {mn, mx, has_v, nc}
       end
 
-      private def self.scan_float_col(col, rows : Int32, sel : Arrow::SelectionVector?, has_nulls : Bool) : {Float64, Float64, Bool, Int64}
-        ptr = col.values_ptr
-        has_v = false
-        mn = 0.0
-        mx = 0.0
-        nc = 0_i64
-        if sel.nil? && !has_nulls
-          i = 0
-          while i < rows
-            v = ptr[i].to_f64
-            unless v.nan?
-              if !has_v
-                mn = v; mx = v; has_v = true
-              elsif v < mn
-                mn = v
-              elsif v > mx
-                mx = v
-              end
-            end
-            i += 1
-          end
-          return {mn, mx, has_v, 0_i64}
+      private def self.to_json_float(v : PredicateValue) : JSON::Any?
+        case v
+        when Float32, Float64
+          f = v.to_f64
+          f.finite? ? JSON::Any.new(f) : nil
+        else
+          nil
         end
-
-        rows.times do |li|
-          pi = sel ? sel[li].to_i32 : li
-          if has_nulls && col.null?(pi)
-            nc += 1_i64
-            next
-          end
-          v = ptr[pi].to_f64
-          next if v.nan?
-          if !has_v
-            mn = v; mx = v; has_v = true
-          elsif v < mn
-            mn = v
-          elsif v > mx
-            mx = v
-          end
-        end
-        {mn, mx, has_v, nc}
       end
     end
 
     # Evaluates `FilePredicate`s against Delta Lake `AddAction` partition values
-    # and JSON `stats` (`minValues`/`maxValues`) to prune entire Parquet files
-    # before opening any file footers.
+    # and JSON `stats` (`minValues`/`maxValues`/`nullCount`) to prune entire
+    # Parquet files before opening any file footers.
     module DeltaFilePruner
       extend self
 
       def collect_predicate_columns(predicates : Array(FilePredicate)) : Set(String)
         cols = Set(String).new
-        predicates.each { |p| collect_cols_rec(p, cols) }
+        predicates.each(&.collect_columns(cols))
         cols
       end
 
-      private def collect_cols_rec(pred : FilePredicate, cols : Set(String)) : Nil
+      # Coerces ISO-string literals targeting `Date32` or `Timestamp` columns
+      # into their canonical integer representations so `Arrow::Stats::Pruner`
+      # and `Arrow::Parquet::RowGroupPruner` can prune both partition values and
+      # statistics uniformly. Zero-alloc fast path when no rewrite is needed.
+      def normalize_predicates(
+        predicates : Array(FilePredicate),
+        schema : Arrow::Schema,
+      ) : Array(FilePredicate)
+        return predicates if predicates.empty?
+        rewritten : Array(FilePredicate)? = nil
+        predicates.each_with_index do |p, idx|
+          np = normalize_predicate(p, schema)
+          if rewritten
+            rewritten << np
+          elsif !np.same?(p)
+            arr = Array(FilePredicate).new(predicates.size)
+            idx.times { |j| arr << predicates[j] }
+            arr << np
+            rewritten = arr
+          end
+        end
+        rewritten || predicates
+      end
+
+      private def normalize_predicate(pred : FilePredicate, schema : Arrow::Schema) : FilePredicate
         case pred.kind
-        when .and?, .or?
-          pred.left.try { |l| collect_cols_rec(l, cols) }
-          pred.right.try { |r| collect_cols_rec(r, cols) }
-        when .compare?, .in_list?
-          cols << pred.column unless pred.column.empty?
+        when .compare?
+          val = pred.value
+          return pred unless val.is_a?(String)
+          idx = schema.index_of?(pred.column)
+          return pred unless idx
+          dt = schema[idx].data_type
+          return pred unless dt.kind.date32? || dt.kind.timestamp?
+          parsed = Arrow::Predicate.parse_partition_value(val, dt)
+          return pred if parsed.nil?
+          FilePredicate.new(pred.kind, column: pred.column, op: pred.op, value: parsed)
+        when .in_list?
+          vals = pred.values
+          return pred unless vals && !vals.empty?
+          idx = schema.index_of?(pred.column)
+          return pred unless idx
+          dt = schema[idx].data_type
+          return pred unless dt.kind.date32? || dt.kind.timestamp?
+          any_changed = false
+          new_vals = vals.map do |v|
+            if v.is_a?(String)
+              parsed = Arrow::Predicate.parse_partition_value(v, dt)
+              if !parsed.nil?
+                any_changed = true
+                next parsed
+              end
+            end
+            v
+          end
+          return pred unless any_changed
+          FilePredicate.new(pred.kind, column: pred.column, values: new_vals, negated: pred.negated?)
+        when .and?
+          l = pred.left
+          r = pred.right
+          return pred unless l && r
+          nl = normalize_predicate(l, schema)
+          nr = normalize_predicate(r, schema)
+          (nl.same?(l) && nr.same?(r)) ? pred : FilePredicate.and(nl, nr)
+        when .or?
+          l = pred.left
+          r = pred.right
+          return pred unless l && r
+          nl = normalize_predicate(l, schema)
+          nr = normalize_predicate(r, schema)
+          (nl.same?(l) && nr.same?(r)) ? pred : FilePredicate.or(nl, nr)
+        when .not?
+          inner = pred.left
+          return pred unless inner
+          ni = normalize_predicate(inner, schema)
+          ni.same?(inner) ? pred : FilePredicate.not(ni)
+        else
+          pred
         end
       end
 
@@ -594,15 +398,40 @@ module Arrow
         schema : Arrow::Schema,
         predicates : Array(FilePredicate),
         stats : DeltaFileStats?,
+        pred_columns : Set(String)? = nil,
+        normalized : Bool = false,
       ) : Bool
         return false if predicates.empty?
-        predicates.any? { |pred| predicate_prunes?(add, schema, pred, stats) }
+
+        norm_preds = normalized ? predicates : normalize_predicates(predicates, schema)
+        pvals : Hash(String, String?)? = if add.partition_values.empty?
+          nil
+        else
+          h = Hash(String, String?).new(initial_capacity: add.partition_values.size)
+          add.partition_values.each { |k, v| h[k] = v }
+          h
+        end
+
+        cols = if st = stats
+                 st.to_column_stats(schema, pred_columns || collect_predicate_columns(norm_preds))
+               else
+                 {} of String => Arrow::Stats::ColumnStats
+               end
+        row_count = stats.try(&.num_records) || 0_i64
+
+        Arrow::Stats::Pruner.can_prune_all?(
+          norm_preds,
+          row_count,
+          cols,
+          partition_values: pvals,
+          schema: schema,
+        )
       end
 
       # Zero-allocation byte-scanner fast path for evaluating `predicates` against
       # raw Delta `add.stats` JSON strings without allocating `JSON::Lexer`, `Hash`,
-      # `String` keys, or `JSON::Any`. Falls back to `DeltaFileStats.parse_for_columns`
-      # on any escaped/unusual JSON construct.
+      # `String` keys, or `JSON::Any`. Falls back to parsed stats + `Arrow::Stats::Pruner`
+      # on `IS NULL` / `IS NOT NULL` / `NOT` or escaped JSON constructs.
       def can_prune_raw_stats?(
         add : AddAction,
         raw_stats : String,
@@ -613,15 +442,15 @@ module Arrow
         bytes = raw_stats.to_slice
         min_range = find_json_object_section(bytes, "minValues".to_slice)
         max_range = find_json_object_section(bytes, "maxValues".to_slice)
-        return false if min_range.nil? && max_range.nil?
 
         predicates.any? do |pred|
-          raw_predicate_prunes?(add, bytes, min_range, max_range, schema, pred)
+          raw_predicate_prunes?(add, raw_stats, bytes, min_range, max_range, schema, pred)
         end
       end
 
       private def raw_predicate_prunes?(
         add : AddAction,
+        raw_stats : String,
         bytes : Bytes,
         min_range : {Int32, Int32}?,
         max_range : {Int32, Int32}?,
@@ -629,26 +458,34 @@ module Arrow
         pred : FilePredicate,
       ) : Bool
         case pred.kind
+        when .always_false?
+          true
         when .and?
           l = pred.left
           r = pred.right
-          return false unless l && r
-          raw_predicate_prunes?(add, bytes, min_range, max_range, schema, l) ||
-            raw_predicate_prunes?(add, bytes, min_range, max_range, schema, r)
+          (l ? raw_predicate_prunes?(add, raw_stats, bytes, min_range, max_range, schema, l) : false) ||
+            (r ? raw_predicate_prunes?(add, raw_stats, bytes, min_range, max_range, schema, r) : false)
         when .or?
           l = pred.left
           r = pred.right
           return false unless l && r
-          raw_predicate_prunes?(add, bytes, min_range, max_range, schema, l) &&
-            raw_predicate_prunes?(add, bytes, min_range, max_range, schema, r)
+          raw_predicate_prunes?(add, raw_stats, bytes, min_range, max_range, schema, l) &&
+            raw_predicate_prunes?(add, raw_stats, bytes, min_range, max_range, schema, r)
         when .compare?
           val = pred.value
           return false if val.nil?
           raw_compare_prunes?(add, bytes, min_range, max_range, schema, pred.column, val, pred.op)
         when .in_list?
           vals = pred.values
-          return false if vals.nil? || vals.empty?
-          vals.all? { |v| raw_compare_prunes?(add, bytes, min_range, max_range, schema, pred.column, v, PredicateOp::Eq) }
+          if pred.negated?
+            return false if vals.nil? || vals.empty?
+            vals.any? { |v| !v.nil? && raw_compare_prunes?(add, bytes, min_range, max_range, schema, pred.column, v, PredicateOp::Neq) }
+          else
+            return true if vals.nil? || vals.empty?
+            vals.all? { |v| v.nil? || raw_compare_prunes?(add, bytes, min_range, max_range, schema, pred.column, v, PredicateOp::Eq) }
+          end
+        when .is_null?, .is_not_null?, .not?
+          can_prune?(add, schema, [pred], DeltaFileStats.parse(raw_stats))
         else
           false
         end
@@ -668,10 +505,14 @@ module Arrow
         dt = col_idx ? schema[col_idx].data_type : nil
 
         if pval = add.partition_values[col_name]?
-          if dt
-            return true if pruned_by_string_bound?(pval, pval, dt, op, val)
-          elsif sv = val.as?(String)
-            return true if prune_range?(pval, pval, sv, op)
+          pv_val : PredicateValue = dt ? Arrow::Predicate.parse_partition_value(pval, dt) : pval
+          target_val : PredicateValue = if val.is_a?(String) && dt && (dt.kind.date32? || dt.kind.timestamp?)
+            Arrow::Predicate.parse_partition_value(val, dt) || val
+          else
+            val
+          end
+          if !pv_val.nil? && Arrow::Stats::Pruner.can_prune_bounds?(op, target_val, pv_val, pv_val, null_count: 0_i64, row_count: 1_i64)
+            return true
           end
         end
 
@@ -703,7 +544,7 @@ module Arrow
         when .int8?, .int16?, .int32?, .int64?, .timestamp?, .duration?
           lo = parse_i64_slice(bytes, ms, me) || return false
           hi = parse_i64_slice(bytes, xs, xe) || return false
-          iv = to_i64?(val) || return false
+          iv = to_i64?(val) || (val.is_a?(String) && dt.kind.timestamp? ? Arrow::Predicate.parse_partition_value(val, dt).as?(Int64) : nil) || return false
           prune_range?(lo, hi, iv, op)
         when .uint8?, .uint16?, .uint32?, .uint64?
           lo = parse_i64_slice(bytes, ms, me) || return false
@@ -730,7 +571,6 @@ module Arrow
                               bytes[xs] == '"'.ord.to_u8 && bytes[xe - 1] == '"'.ord.to_u8
           lo_slice = bytes[ms + 1, me - ms - 2]
           hi_slice = bytes[xs + 1, xe - xs - 2]
-          # Fall back if strings contain backslash escapes
           if lo_slice.includes?('\\'.ord.to_u8) || hi_slice.includes?('\\'.ord.to_u8)
             lo_s = String.from_json(String.new(bytes[ms, me - ms]))
             hi_s = String.from_json(String.new(bytes[xs, xe - xs]))
@@ -741,6 +581,7 @@ module Arrow
           cmp_hi = compare_slices(val_slice, hi_slice)
           case op
           when .eq?  then cmp_lo < 0 || cmp_hi > 0
+          when .neq? then cmp_lo == 0 && cmp_hi == 0
           when .lt?  then cmp_lo <= 0
           when .lte? then cmp_lo < 0
           when .gt?  then cmp_hi >= 0
@@ -750,16 +591,16 @@ module Arrow
         when .date32?
           lo = parse_i64_slice(bytes, ms, me) || begin
             if bytes[ms] == '"'.ord.to_u8 && bytes[me - 1] == '"'.ord.to_u8
-              parse_date32_string?(String.new(bytes[ms + 1, me - ms - 2]))
+              Arrow::Predicate.parse_partition_value(String.new(bytes[ms + 1, me - ms - 2]), dt).as?(Int32).try(&.to_i64)
             end
           end
           hi = parse_i64_slice(bytes, xs, xe) || begin
             if bytes[xs] == '"'.ord.to_u8 && bytes[xe - 1] == '"'.ord.to_u8
-              parse_date32_string?(String.new(bytes[xs + 1, xe - xs - 2]))
+              Arrow::Predicate.parse_partition_value(String.new(bytes[xs + 1, xe - xs - 2]), dt).as?(Int32).try(&.to_i64)
             end
           end
           return false unless lo && hi
-          iv = to_i64?(val) || (val.is_a?(String) ? parse_date32_string?(val) : nil)
+          iv = to_i64?(val) || (val.is_a?(String) ? Arrow::Predicate.parse_partition_value(val, dt).as?(Int32).try(&.to_i64) : nil)
           return false unless iv
           prune_range?(lo, hi, iv, op)
         else
@@ -810,7 +651,6 @@ module Arrow
 
       private def parse_f64_slice(bytes : Bytes, s : Int32, e : Int32) : Float64?
         return nil if s >= e
-        # Fast int check first
         if iv = parse_i64_slice(bytes, s, e)
           return iv.to_f64
         end
@@ -872,7 +712,7 @@ module Arrow
       # Finds the raw value token `{start, end}` for `key` inside a JSON object slice `[obj_s, obj_e)`.
       private def find_json_field_value(bytes : Bytes, obj_s : Int32, obj_e : Int32, key : Bytes) : {Int32, Int32}?
         ptr = bytes.to_unsafe
-        i = obj_s + 1 # skip '{'
+        i = obj_s + 1
         while i < obj_e
           i = skip_ws(ptr, i, obj_e)
           return nil if i >= obj_e || ptr[i] == '}'.ord.to_u8
@@ -968,171 +808,6 @@ module Arrow
         end
       end
 
-      private def predicate_prunes?(
-        add : AddAction,
-        schema : Arrow::Schema,
-        pred : FilePredicate,
-        stats : DeltaFileStats?,
-      ) : Bool
-        case pred.kind
-        when .and?
-          l = pred.left
-          r = pred.right
-          return false unless l && r
-          predicate_prunes?(add, schema, l, stats) || predicate_prunes?(add, schema, r, stats)
-        when .or?
-          l = pred.left
-          r = pred.right
-          return false unless l && r
-          predicate_prunes?(add, schema, l, stats) && predicate_prunes?(add, schema, r, stats)
-        when .compare?
-          val = pred.value
-          return false if val.nil?
-          compare_prunes?(add, schema, pred.column, val, pred.op, stats)
-        when .in_list?
-          vals = pred.values
-          return false if vals.nil? || vals.empty?
-          vals.all? { |v| compare_prunes?(add, schema, pred.column, v, PredicateOp::Eq, stats) }
-        else
-          false
-        end
-      end
-
-      private def compare_prunes?(
-        add : AddAction,
-        schema : Arrow::Schema,
-        col_name : String,
-        val : PredicateValue,
-        op : PredicateOp,
-        stats : DeltaFileStats?,
-      ) : Bool
-        col_idx = schema.index_of?(col_name)
-        dt = col_idx ? schema[col_idx].data_type : nil
-
-        if pval = add.partition_values[col_name]?
-          if dt
-            return true if pruned_by_string_bound?(pval, pval, dt, op, val)
-          elsif sv = val.as?(String)
-            return true if prune_range?(pval, pval, sv, op)
-          end
-        end
-
-        return false unless dt
-
-        if st = stats
-          min_any = st.min_values[col_name]?
-          max_any = st.max_values[col_name]?
-          if min_any && max_any && !min_any.raw.nil? && !max_any.raw.nil?
-            return pruned_by_json_bounds?(min_any, max_any, dt, op, val)
-          end
-        end
-
-        false
-      end
-
-      private def pruned_by_string_bound?(
-        min_s : String,
-        max_s : String,
-        dt : Arrow::DataType,
-        op : PredicateOp,
-        val : PredicateValue,
-      ) : Bool
-        case dt.kind
-        when .int8?, .int16?, .int32?, .int64?, .timestamp?, .duration?
-          lo = min_s.to_i64? || return false
-          hi = max_s.to_i64? || return false
-          iv = to_i64?(val) || return false
-          prune_range?(lo, hi, iv, op)
-        when .date32?
-          lo = parse_date32_string?(min_s) || return false
-          hi = parse_date32_string?(max_s) || return false
-          iv = to_i64?(val) || (val.is_a?(String) ? parse_date32_string?(val) : nil)
-          return false unless iv
-          prune_range?(lo, hi, iv, op)
-        when .uint8?, .uint16?, .uint32?, .uint64?
-          lo = min_s.to_u64? || return false
-          hi = max_s.to_u64? || return false
-          uv = to_u64?(val) || return false
-          prune_range?(lo, hi, uv, op)
-        when .float32?, .float64?
-          lo = min_s.to_f64? || return false
-          hi = max_s.to_f64? || return false
-          fv = to_f64?(val) || return false
-          return false if lo.nan? || hi.nan? || fv.nan?
-          prune_range?(lo, hi, fv, op)
-        when .boolean?
-          lo = min_s.downcase == "true" ? 1 : 0
-          hi = max_s.downcase == "true" ? 1 : 0
-          vb = val.as?(Bool)
-          return false if vb.nil?
-          prune_range?(lo, hi, vb ? 1 : 0, op)
-        when .utf8_view?
-          sv = val.as?(String)
-          return false unless sv
-          prune_range?(min_s, max_s, sv, op)
-        else
-          false
-        end
-      end
-
-      private def pruned_by_json_bounds?(
-        min_any : JSON::Any,
-        max_any : JSON::Any,
-        dt : Arrow::DataType,
-        op : PredicateOp,
-        val : PredicateValue,
-      ) : Bool
-        case dt.kind
-        when .int8?, .int16?, .int32?, .int64?, .timestamp?, .duration?
-          lo = min_any.as_i64? || return false
-          hi = max_any.as_i64? || return false
-          iv = to_i64?(val) || return false
-          prune_range?(lo, hi, iv, op)
-        when .date32?
-          lo = min_any.as_i64? || min_any.as_s?.try { |s| parse_date32_string?(s) } || return false
-          hi = max_any.as_i64? || max_any.as_s?.try { |s| parse_date32_string?(s) } || return false
-          iv = to_i64?(val) || (val.is_a?(String) ? parse_date32_string?(val) : nil)
-          return false unless iv
-          prune_range?(lo, hi, iv, op)
-        when .uint8?, .uint16?, .uint32?, .uint64?
-          lo = min_any.as_i64? || return false
-          hi = max_any.as_i64? || return false
-          return false if lo < 0_i64 || hi < 0_i64
-          uv = to_u64?(val) || return false
-          prune_range?(lo.to_u64, hi.to_u64, uv, op)
-        when .float32?, .float64?
-          lo = min_any.as_f? || min_any.as_i64?.try(&.to_f64) || return false
-          hi = max_any.as_f? || max_any.as_i64?.try(&.to_f64) || return false
-          fv = to_f64?(val) || return false
-          return false if lo.nan? || hi.nan? || fv.nan?
-          prune_range?(lo, hi, fv, op)
-        when .boolean?
-          b_lo = min_any.as_bool?
-          b_hi = max_any.as_bool?
-          vb = val.as?(Bool)
-          return false if b_lo.nil? || b_hi.nil? || vb.nil?
-          prune_range?(b_lo ? 1 : 0, b_hi ? 1 : 0, vb ? 1 : 0, op)
-        when .utf8_view?
-          lo = min_any.as_s? || return false
-          hi = max_any.as_s? || return false
-          sv = val.as?(String)
-          return false unless sv
-          prune_range?(lo, hi, sv, op)
-        else
-          false
-        end
-      end
-
-      private def parse_date32_string?(s : String) : Int64?
-        if iv = s.to_i64?
-          return iv
-        end
-        t = Time.parse_utc(s, "%Y-%m-%d")
-        (t.to_unix // 86_400_i64)
-      rescue Time::Format::Error
-        nil
-      end
-
       private def to_i64?(val : PredicateValue) : Int64?
         case val
         when Int8   then val.to_i64
@@ -1180,6 +855,7 @@ module Arrow
       private def prune_range?(lo, hi, val, op : PredicateOp) : Bool
         case op
         when .eq?  then val < lo || val > hi
+        when .neq? then lo == val && hi == val
         when .lt?  then lo >= val
         when .lte? then lo > val
         when .gt?  then hi <= val

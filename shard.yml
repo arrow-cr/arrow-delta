@@ -17,8 +17,17 @@ dependencies:
   arrow-select:
     github: arrow-cr/arrow-select
     branch: main
+  arrow-predicate:
+    github: arrow-cr/arrow-predicate
+    branch: main
+  arrow-stats:
+    github: arrow-cr/arrow-stats
+    branch: main
   arrow-parquet:
     github: arrow-cr/arrow-parquet
+    branch: main
+  arrow-dataset:
+    github: arrow-cr/arrow-dataset
     branch: main
   object-store:
     github: object-store-cr/object-store

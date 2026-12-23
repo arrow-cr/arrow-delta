@@ -1068,4 +1068,151 @@ describe Arrow::Delta do
       end
     end
   end
+
+  it "implements Arrow::Dataset::WritableTable and Arrow::Dataset::ScanPlan uniformly with zero MemoryPool leaks" do
+    with_checked_pool do |pool|
+      store = ObjectStore::MemoryObjectStore.new
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: true),
+      ])
+
+      delta_tbl = Arrow::Delta::DeltaTable.create(
+        store,
+        "lake/dataset_iface",
+        schema,
+        pool: pool,
+        partition_columns: ["region"],
+      )
+
+      # Verify type conformance and shared aliases
+      delta_tbl.is_a?(Arrow::Dataset::Table).should be_true
+      delta_tbl.is_a?(Arrow::Dataset::WritableTable).should be_true
+      delta_tbl.cache.meta_cache.is_a?(Arrow::Dataset::ParquetMetaCache).should be_true
+      Arrow::Delta::ReadMetrics.new.is_a?(Arrow::Stats::ReadMetrics).should be_true
+
+      b0 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["us", "us", "us"], pool: pool),
+        Arrow::Utf8ViewArray.from_nullable(["a", "b", "c"], pool: pool),
+      ] of Arrow::ColumnArray)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([10_i64, 11_i64, 12_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["eu", "eu", "eu"], pool: pool),
+        Arrow::Utf8ViewArray.from_nullable([nil, nil, nil], pool: pool),
+      ] of Arrow::ColumnArray)
+
+      begin
+        # Append through generic Arrow::Dataset::WritableTable interface
+        writable : Arrow::Dataset::WritableTable = delta_tbl
+        v1 = writable.append([b0], pool)
+        v1.should eq(1_i64)
+        v2 = delta_tbl.append([b1], pool: pool, partition_values: {"region" => "eu"})
+        v2.should eq(2_i64)
+
+        # Exercise generic Arrow::Dataset::Table & Arrow::Dataset::ScanPlan interface
+        table : Arrow::Dataset::Table = delta_tbl
+        table.schema.column_names.should eq(["id", "region", "note"])
+
+        pred = Arrow::Predicate.and(
+          Arrow::Predicate.gte("id", 10_i64),
+          Arrow::Predicate.is_null("note"),
+        )
+        plan : Arrow::Dataset::ScanPlan = table.plan_scan(
+          projection: [0, 1],
+          predicates: [pred],
+          limit: 2_i64,
+        )
+        plan.schema.column_names.should eq(["id", "region"])
+        plan.full_schema.column_names.should eq(["id", "region", "note"])
+        plan.file_count.should eq(1)
+        plan.pruned_files.should eq(1)
+        plan.describe.should contain("DeltaScan(v2)")
+        plan.describe.should contain("pruned_files=1")
+
+        # Concrete Delta ScanPlan metadata
+        delta_plan = plan.as(Arrow::Delta::ScanPlan)
+        delta_plan.snapshot_version.should eq(2_i64)
+        delta_plan.active_files.size.should eq(1)
+
+        # Open stream through Arrow::Dataset::ScanPlan#open_stream
+        stream = plan.open_stream(pool: pool, parallel: true)
+        got_stream = stream.collect_batches
+        begin
+          got_stream.sum(&.row_count).should eq(2)
+          got_stream.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([10_i64, 11_i64])
+          got_stream.flat_map { |b| b["region"].as(Arrow::Utf8ViewArray).to_a.compact }.should eq(["eu", "eu"])
+        ensure
+          got_stream.each(&.release)
+        end
+
+        # Execute plan via Arrow::Dataset::ScanPlan#read_batches
+        got_plan = plan.read_batches(pool: pool, parallel: false)
+        begin
+          got_plan.sum(&.row_count).should eq(2)
+        ensure
+          got_plan.each(&.release)
+        end
+
+        # Execute via Arrow::Dataset::Table#read_batches with IS NOT NULL pruning
+        not_null_batches = table.read_batches(
+          projection: [0],
+          predicates: [Arrow::Predicate.is_not_null("note")],
+          pool: pool,
+        )
+        begin
+          not_null_batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 2_i64, 3_i64])
+        ensure
+          not_null_batches.each(&.release)
+        end
+
+        # Time-travel plan_scan(version: 1) sees only v1
+        m_v1 = Arrow::Delta::ReadMetrics.new
+        v1_plan = delta_tbl.plan_scan(version: 1_i64, pool: pool, metrics: m_v1)
+        v1_plan.snapshot_version.should eq(1_i64)
+        v1_plan.file_count.should eq(1)
+        v1_plan.metrics.should eq(m_v1)
+        v1_batches = v1_plan.read_batches(pool: pool)
+        begin
+          v1_batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 2_i64, 3_i64])
+          m_v1.files_read.should eq(1_i64)
+          m_v1.rows_read.should eq(3_i64)
+        ensure
+          v1_batches.each(&.release)
+        end
+
+        # Cancellation token halts scan cleanly with zero leaks
+        cancel = Arrow::CancellationToken.new
+        cancel.cancel
+        cancelled_batches = table.read_batches(pool: pool, cancellation: cancel)
+        cancelled_batches.should be_empty
+
+        # Verify uncached raw-stats byte scanner fast path still prunes accurately
+        raw_add = delta_tbl.active_files[0]
+        raw_stats = raw_add.stats.not_nil!
+        Arrow::Delta::DeltaFilePruner.can_prune_raw_stats?(
+          raw_add,
+          raw_stats,
+          schema,
+          [Arrow::Predicate.gt("id", 5_i64)],
+        ).should be_true
+        Arrow::Delta::DeltaFilePruner.can_prune_raw_stats?(
+          raw_add,
+          raw_stats,
+          schema,
+          [Arrow::Predicate.is_null("note")],
+        ).should be_true
+        Arrow::Delta::DeltaFilePruner.can_prune_raw_stats?(
+          raw_add,
+          raw_stats,
+          schema,
+          [Arrow::Predicate.eq("id", 2_i64)],
+        ).should be_false
+      ensure
+        b0.release
+        b1.release
+      end
+    end
+  end
 end
