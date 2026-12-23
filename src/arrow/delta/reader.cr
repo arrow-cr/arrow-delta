@@ -123,25 +123,16 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
-        metrics : ReadMetrics? = @metrics,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       ) : Arrow::BatchStream
-        if bc = bloom_cache
-          @parquet_plan.open_stream(
-            pool: pool,
-            cancellation: cancellation,
-            parallel: parallel,
-            metrics: metrics,
-            bloom_cache: bc,
-          )
-        else
-          @parquet_plan.open_stream(
-            pool: pool,
-            cancellation: cancellation,
-            parallel: parallel,
-            metrics: metrics,
-          )
-        end
+        @parquet_plan.open_stream(
+          pool: pool,
+          cancellation: cancellation,
+          parallel: parallel,
+          metrics: metrics || @metrics,
+          bloom_cache: bloom_cache,
+        )
       end
 
       def describe(io : IO) : Nil
@@ -202,7 +193,7 @@ module Arrow
         @cancellation : Arrow::CancellationToken? = nil,
         @bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
       )
-        @predicates = DeltaFilePruner.normalize_predicates(predicates, @full_schema)
+        @predicates = Arrow::Predicate.normalize_for_schema(predicates, @full_schema)
         @schema = if proj = @projection
                     @full_schema.project(proj)
                   else
@@ -298,17 +289,10 @@ module Arrow
       extend self
 
       def build_file_task(log : DeltaLog, add : AddAction) : Arrow::Dataset::ParquetFileTask
-        pvals : Hash(String, String?)? = if add.partition_values.empty?
-          nil
-        else
-          h = Hash(String, String?).new(initial_capacity: add.partition_values.size)
-          add.partition_values.each { |k, v| h[k] = v }
-          h
-        end
         Arrow::Dataset::ParquetFileTask.new(
           path: log.data_file_path(add.path),
           size: add.size,
-          partition_values: pvals,
+          partition_values: add.partition_values.empty? ? nil : add.partition_values,
         )
       end
 
@@ -349,8 +333,8 @@ module Arrow
         metrics.try(&.record_files_total(total))
         return {snapshot.active_files, 0} if predicates.empty?
 
-        norm_preds = normalized ? predicates : DeltaFilePruner.normalize_predicates(predicates, snapshot.schema)
-        pred_cols = DeltaFilePruner.collect_predicate_columns(norm_preds)
+        norm_preds = normalized ? predicates : Arrow::Predicate.normalize_for_schema(predicates, snapshot.schema)
+        pred_cols = Arrow::Predicate.collect_columns(norm_preds)
         kept = Array(AddAction).new(total)
         pruned = 0
         snapshot.active_files.each do |add|
@@ -374,13 +358,23 @@ module Arrow
         limit : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cache : DeltaTableCache? = nil,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         metrics : ReadMetrics? = nil,
         snapshot : DeltaSnapshot? = nil,
+        columns : Array(String)? = nil,
       ) : ScanPlan
         snap = snapshot || log.snapshot(version, pool: pool)
         full_schema = snap.schema
-        norm_preds = DeltaFilePruner.normalize_predicates(predicates, full_schema)
+        resolved_proj = if projection && columns
+                          raise ArgumentError.new("Cannot specify both projection and columns")
+                        elsif projection
+                          projection
+                        elsif cols = columns
+                          cols.map { |name| full_schema.index_of(name) }
+                        else
+                          nil
+                        end
+        norm_preds = Arrow::Predicate.normalize_for_schema(predicates, full_schema)
         active_files, pruned = prune_files(snap, norm_preds, cache, metrics, normalized: true)
         tasks = active_files.map { |add| build_file_task(log, add) }
 
@@ -389,7 +383,7 @@ module Arrow
           full_schema: full_schema,
           files: tasks,
           pruned_files: pruned,
-          projection: projection,
+          projection: resolved_proj,
           predicates: norm_preds,
           limit: limit,
           meta_cache: cache.try(&.meta_cache),
@@ -414,7 +408,8 @@ module Arrow
         parallel : Bool = true,
         snapshot : DeltaSnapshot? = nil,
         cancellation : Arrow::CancellationToken? = nil,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
+        columns : Array(String)? = nil,
       ) : Arrow::BatchStream
         plan_scan(
           log,
@@ -427,6 +422,7 @@ module Arrow
           bloom_cache: bloom_cache,
           metrics: metrics,
           snapshot: snapshot,
+          columns: columns,
         ).open_stream(
           pool: pool,
           cancellation: cancellation,
@@ -448,7 +444,8 @@ module Arrow
         parallel : Bool = true,
         snapshot : DeltaSnapshot? = nil,
         cancellation : Arrow::CancellationToken? = nil,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
+        columns : Array(String)? = nil,
       ) : Array(Arrow::RecordBatch)
         scan(
           log,
@@ -463,6 +460,7 @@ module Arrow
           snapshot: snapshot,
           cancellation: cancellation,
           bloom_cache: bloom_cache,
+          columns: columns,
         ).collect_batches
       end
 
@@ -517,7 +515,7 @@ module Arrow
         description : String? = nil,
         partition_columns : Array(String) = [] of String,
         configuration : Hash(String, String) = {} of String => String,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
         write_stats : Bool = true,
       ) : Int64
@@ -541,7 +539,7 @@ module Arrow
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
@@ -563,7 +561,7 @@ module Arrow
         stream : Arrow::BatchStream,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
@@ -589,7 +587,7 @@ module Arrow
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
@@ -611,7 +609,7 @@ module Arrow
         stream : Arrow::BatchStream,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
@@ -649,11 +647,12 @@ module Arrow
     end
 
     # High-level Arrow-native Delta Lake table handle implementing
-    # `Arrow::Dataset::WritableTable` and supporting ACID reads/writes,
-    # time-travel, projection & predicate pruning, checkpoints, vacuum, and
-    # incremental `Arrow::BatchStream` scans.
+    # `Arrow::Dataset::WritableTable` and `Arrow::Dataset::VersionedTable`,
+    # supporting ACID reads/writes, time-travel, projection & predicate pruning,
+    # checkpoints, vacuum, and incremental `Arrow::BatchStream` scans.
     class DeltaTable
       include Arrow::Dataset::WritableTable
+      include Arrow::Dataset::VersionedTable
 
       getter log : DeltaLog
       getter version : Int64?
@@ -699,7 +698,7 @@ module Arrow
         description : String? = nil,
         partition_columns : Array(String) = [] of String,
         configuration : Hash(String, String) = {} of String => String,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
         write_stats : Bool = true,
       ) : DeltaTable
@@ -727,6 +726,14 @@ module Arrow
         @log.latest_version
       end
 
+      def current_snapshot_id : Int64?
+        @snapshot.version
+      end
+
+      def pinned_snapshot_id : Int64?
+        @version
+      end
+
       # Reloads the table snapshot. If this handle is pinned to a specific `version`,
       # it remains immutable at that historical version.
       def refresh(pool : Arrow::MemoryPool = Arrow::MemoryPool.default) : DeltaSnapshot
@@ -744,16 +751,50 @@ module Arrow
         DeltaTable.new(@log, version: target_version, cache: @cache, pool: pool)
       end
 
+      def at_snapshot(
+        snapshot_id : Int64,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : DeltaTable
+        at_version(snapshot_id, pool: pool)
+      end
+
+      # Returns a new time-travel `DeltaTable` pinned to the latest committed
+      # version whose timestamp is `<= timestamp_ms`. Raises `VersionNotFoundError`
+      # if no version exists at or before `timestamp_ms`.
+      def as_of(
+        timestamp_ms : Int64,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : DeltaTable
+        target : Int64? = nil
+        @log.snapshot_history.each do |info|
+          if (ts = info.timestamp_ms) && ts <= timestamp_ms
+            target = info.id
+          end
+        end
+        unless target
+          raise VersionNotFoundError.new(
+            -1_i64,
+            "No Delta version exists at or before timestamp #{timestamp_ms} in #{@log.table_path.inspect}",
+          )
+        end
+        at_version(target, pool: pool)
+      end
+
+      def snapshot_history : Array(Arrow::Dataset::SnapshotInfo)
+        @log.snapshot_history
+      end
+
       # Builds a uniform `Arrow::Delta::ScanPlan` (`Arrow::Dataset::ScanPlan`)
       # with Delta partition & JSON stats pruning applied.
       def plan_scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
+        columns : Array(String)? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         version : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-        metrics : ReadMetrics? = nil,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
       ) : ScanPlan
         snap = if v = version
                  @log.snapshot(v, pool: pool)
@@ -776,6 +817,7 @@ module Arrow
           bloom_cache: bloom_cache,
           metrics: metrics,
           snapshot: snap,
+          columns: columns,
         )
       end
 
@@ -786,18 +828,20 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
-        metrics : ReadMetrics? = nil,
+        columns : Array(String)? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         version : Int64? = nil,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
       ) : Arrow::BatchStream
         plan_scan(
           projection: projection,
           predicates: predicates,
           limit: limit,
-          version: version,
-          pool: pool,
+          columns: columns,
           metrics: metrics,
           bloom_cache: bloom_cache,
+          version: version,
+          pool: pool,
         ).open_stream(
           pool: pool,
           cancellation: cancellation,
@@ -812,9 +856,10 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
-        metrics : ReadMetrics? = nil,
+        columns : Array(String)? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         version : Int64? = nil,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
       ) : Array(Arrow::RecordBatch)
         scan(
           projection: projection,
@@ -823,9 +868,10 @@ module Arrow
           pool: pool,
           cancellation: cancellation,
           parallel: parallel,
+          columns: columns,
           metrics: metrics,
-          version: version,
           bloom_cache: bloom_cache,
+          version: version,
         ).collect_batches
       end
 
@@ -834,11 +880,12 @@ module Arrow
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-        metrics : ReadMetrics? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
         parallel : Bool = true,
         cancellation : Arrow::CancellationToken? = nil,
         version : Int64? = nil,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
+        columns : Array(String)? = nil,
       ) : Array(Arrow::RecordBatch)
         read_batches(
           projection: projection,
@@ -847,9 +894,10 @@ module Arrow
           pool: pool,
           cancellation: cancellation,
           parallel: parallel,
+          columns: columns,
           metrics: metrics,
-          version: version,
           bloom_cache: bloom_cache,
+          version: version,
         )
       end
 
@@ -864,7 +912,7 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         metrics : ReadMetrics? = nil,
         cancellation : Arrow::CancellationToken? = nil,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       ) : IncrementalDeltaBatchStream
         Reader.read_incremental(
           @log,
@@ -889,10 +937,11 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         schema : Arrow::Schema? = nil,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
+        ensure_writable!("append")
         ver = @log.append(
           schema || @schema,
           batches,
@@ -902,7 +951,7 @@ module Arrow
           write_stats: write_stats,
           max_retries: max_retries,
         )
-        refresh(pool: pool) if @version.nil?
+        refresh(pool: pool)
         ver
       end
 
@@ -910,10 +959,11 @@ module Arrow
         stream : Arrow::BatchStream,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
+        ensure_writable!("append_stream")
         ver = Writer.append_stream(
           @log,
           stream,
@@ -923,7 +973,7 @@ module Arrow
           write_stats: write_stats,
           max_retries: max_retries,
         )
-        refresh(pool: pool) if @version.nil?
+        refresh(pool: pool)
         ver
       end
 
@@ -932,10 +982,11 @@ module Arrow
         schema : Arrow::Schema? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
+        ensure_writable!("overwrite")
         ver = @log.overwrite(
           schema || @schema,
           batches,
@@ -945,7 +996,7 @@ module Arrow
           write_stats: write_stats,
           max_retries: max_retries,
         )
-        refresh(pool: pool) if @version.nil?
+        refresh(pool: pool)
         ver
       end
 
@@ -954,8 +1005,9 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         max_retries : Int32 = 0,
       ) : Int64
+        ensure_writable!("delete")
         ver = @log.remove_files(relative_paths, max_retries: max_retries)
-        refresh(pool: pool) if @version.nil?
+        refresh(pool: pool)
         ver
       end
 
@@ -988,7 +1040,14 @@ module Arrow
         now : Time = Time.utc,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Array(String)
+        ensure_writable!("vacuum")
         @log.vacuum(retention: retention, dry_run: dry_run, now: now, pool: pool)
+      end
+
+      private def ensure_writable!(operation : String) : Nil
+        if v = @version
+          raise Error.new("Cannot #{operation} on a pinned DeltaTable handle (version #{v}); open an unpinned handle to mutate the table")
+        end
       end
     end
   end

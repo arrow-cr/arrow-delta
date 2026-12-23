@@ -139,12 +139,7 @@ module Arrow
       end
 
       private def parse_time_unit(raw : String?) : Arrow::TimeUnit
-        case raw.try(&.downcase)
-        when "second"      then Arrow::TimeUnit::Second
-        when "millisecond" then Arrow::TimeUnit::Millisecond
-        when "microsecond" then Arrow::TimeUnit::Microsecond
-        else                    Arrow::TimeUnit::Nanosecond
-        end
+        Arrow::TimeUnit.from_name?(raw) || Arrow::TimeUnit::Nanosecond
       end
     end
 

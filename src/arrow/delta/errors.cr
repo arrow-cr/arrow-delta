@@ -7,6 +7,9 @@ module Arrow
     # Raised when an atomic Delta log commit fails optimistic concurrency control
     # because the target log version already exists.
     class CommitConflictError < Error
+      include Arrow::Dataset::ConflictError
+      include Arrow::Dataset::AlreadyExistsError
+
       getter version : Int64
 
       def initialize(@version : Int64, message : String? = nil)
@@ -16,6 +19,8 @@ module Arrow
 
     # Raised when a requested Delta table version does not exist.
     class VersionNotFoundError < Error
+      include Arrow::Dataset::NotFoundError
+
       getter version : Int64
 
       def initialize(@version : Int64, message : String? = nil)

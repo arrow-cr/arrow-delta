@@ -40,28 +40,27 @@ module Arrow
       getter table_path : String
 
       def initialize(@store : ::ObjectStore, table_path : String)
-        @table_path = table_path.rstrip('/')
+        @table_path = Arrow::Dataset::StorePaths.join(table_path)
       end
 
       def log_dir : String
-        @table_path.empty? ? "_delta_log" : "#{@table_path}/_delta_log"
+        Arrow::Dataset::StorePaths.join(@table_path, "_delta_log")
       end
 
       def commit_path(version : Int64) : String
-        "#{log_dir}/#{version.to_s.rjust(20, '0')}.json"
+        Arrow::Dataset::StorePaths.join(log_dir, "#{version.to_s.rjust(20, '0')}.json")
       end
 
       def checkpoint_path(version : Int64) : String
-        "#{log_dir}/#{version.to_s.rjust(20, '0')}.checkpoint.parquet"
+        Arrow::Dataset::StorePaths.join(log_dir, "#{version.to_s.rjust(20, '0')}.checkpoint.parquet")
       end
 
       def last_checkpoint_path : String
-        "#{log_dir}/_last_checkpoint"
+        Arrow::Dataset::StorePaths.join(log_dir, "_last_checkpoint")
       end
 
       def data_file_path(relative_path : String) : String
-        clean = relative_path.lstrip('/')
-        @table_path.empty? ? clean : "#{@table_path}/#{clean}"
+        Arrow::Dataset::StorePaths.resolve(@table_path, relative_path)
       end
 
       # Lists all committed Delta JSON log versions in ascending order.
@@ -194,14 +193,19 @@ module Arrow
           Arrow::Utf8ViewArray.from_values(jsons, pool: pool),
         ] of Arrow::ColumnArray)
 
-        parquet_io = IO::Memory.new(16_384)
         begin
-          Arrow::Parquet::Writer.write_batches([batch], CHECKPOINT_SCHEMA, parquet_io, pool, options)
+          Arrow::Dataset::ParquetIO.write_batches(
+            @store,
+            checkpoint_path(snap.version),
+            CHECKPOINT_SCHEMA,
+            [batch],
+            pool: pool,
+            options: options,
+          )
         ensure
           batch.release
         end
 
-        @store.put(checkpoint_path(snap.version), parquet_io.to_slice)
         lc = LastCheckpoint.new(version: snap.version, size: ckpt_actions.size.to_i64)
         @store.put(last_checkpoint_path, lc.to_json.to_slice)
         lc
@@ -232,8 +236,7 @@ module Arrow
           raise Error.new("Delta table at #{@table_path.inspect} has no commits")
         end
 
-        has_target_json = !json_vers.bsearch_index { |v| v >= target }.try { |i| json_vers[i] == target }.nil? &&
-                          json_vers.bsearch { |v| v >= target } == target
+        has_target_json = json_vers.bsearch { |v| v >= target } == target
         ckpt_ver : Int64? = nil
         if lc = read_last_checkpoint
           if lc.version <= target && ckpt_vers.bsearch { |v| v >= lc.version } == lc.version
@@ -292,7 +295,7 @@ module Arrow
             i = start_idx
             while i < end_idx
               ver = json_vers[i]
-              raw_slice, read_buf = read_commit_bytes_into(ver, read_buf)
+              raw_slice, read_buf = Arrow::Dataset::FastParquetIO.read_small_file_into(@store, commit_path(ver), read_buf)
               parse_and_apply_ndjson(raw_slice, active, skip_commit_info: (i + 1 < end_idx)) do |p, m, ci|
                 protocol = p if p
                 metadata = m if m
@@ -316,6 +319,62 @@ module Arrow
         DeltaSnapshot.new(target, schema, active_files, metadata, protocol, commit_info)
       end
 
+      # Returns chronological commit history descriptors (`Arrow::Dataset::SnapshotInfo`)
+      # across all committed JSON log versions and checkpoint-only versions.
+      def snapshot_history : Array(Arrow::Dataset::SnapshotInfo)
+        json_vers, ckpt_vers = scan_log_versions
+        json_set = json_vers.to_set
+        all_vers = (json_vers + ckpt_vers).uniq!.sort!
+        history = Array(Arrow::Dataset::SnapshotInfo).new(all_vers.size)
+        read_buf = Bytes.empty
+
+        all_vers.each do |ver|
+          parent_id = ver > 0_i64 ? ver - 1_i64 : nil
+          ts : Int64? = nil
+          op : String? = nil
+
+          if json_set.includes?(ver)
+            raw_slice, read_buf = Arrow::Dataset::FastParquetIO.read_small_file_into(@store, commit_path(ver), read_buf)
+            fallback_ts : Int64? = nil
+            each_ndjson_action(raw_slice, skip_commit_info: false) do |action|
+              case action
+              when CommitInfo
+                op = action.operation
+                ts = action.timestamp if action.timestamp > 0_i64
+              when MetadataAction
+                fallback_ts ||= action.created_time
+              when AddAction
+                fallback_ts ||= action.modification_time if action.modification_time > 0_i64
+              when RemoveAction
+                fallback_ts ||= action.deletion_timestamp if action.deletion_timestamp > 0_i64
+              end
+            end
+            ts ||= fallback_ts
+            if ts.nil?
+              begin
+                ts = @store.head(commit_path(ver)).last_modified.try(&.to_unix_ms)
+              rescue ::ObjectStore::NotFoundError
+              end
+            end
+          else
+            op = "CHECKPOINT"
+            begin
+              ts = @store.head(checkpoint_path(ver)).last_modified.try(&.to_unix_ms)
+            rescue ::ObjectStore::NotFoundError
+            end
+          end
+
+          history << Arrow::Dataset::SnapshotInfo.new(
+            id: ver,
+            timestamp_ms: ts,
+            parent_id: parent_id,
+            operation: op,
+          )
+        end
+
+        history
+      end
+
       # Creates a new Delta table at version 0 (`ProtocolAction` + `MetadataAction`,
       # optional initial `batches`, and `CommitInfo`). Raises `CommitConflictError`
       # if version 0 already exists.
@@ -327,7 +386,7 @@ module Arrow
         description : String? = nil,
         partition_columns : Array(String) = [] of String,
         configuration : Hash(String, String) = {} of String => String,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
         write_stats : Bool = true,
       ) : Int64
@@ -342,7 +401,8 @@ module Arrow
         )
 
         if batches.any? { |b| !b.empty? }
-          add = write_data_file(0_i64, schema, batches, pool, options, partition_values, write_stats)
+          pvals = Delta.normalize_partition_values(partition_values, dup: true)
+          add = write_data_file(0_i64, schema, batches, pool, options, pvals, write_stats)
           actions << add
         end
 
@@ -363,15 +423,15 @@ module Arrow
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
         read_ver = latest_version
-        add = write_data_file(read_ver + 1_i64, schema, batches, pool, options, partition_values, write_stats)
+        pvals = Delta.normalize_partition_values(partition_values, dup: true)
+        add = write_data_file(read_ver + 1_i64, schema, batches, pool, options, pvals, write_stats)
 
-        attempt = 0
-        loop do
+        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |attempt|
           read_ver = latest_version if attempt > 0
           next_ver = read_ver + 1_i64
 
@@ -388,13 +448,8 @@ module Arrow
             is_blind_append: true,
           )
 
-          begin
-            commit_actions(next_ver, actions)
-            return next_ver
-          rescue ex : CommitConflictError
-            attempt += 1
-            raise ex if attempt > max_retries
-          end
+          commit_actions(next_ver, actions)
+          next_ver
         end
       end
 
@@ -407,19 +462,19 @@ module Arrow
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
-        partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         write_stats : Bool = true,
         max_retries : Int32 = 0,
       ) : Int64
         cur = latest_version
         add : AddAction? = if batches.any? { |b| !b.empty? }
-          write_data_file(cur + 1_i64, schema, batches, pool, options, partition_values, write_stats)
+          pvals = Delta.normalize_partition_values(partition_values, dup: true)
+          write_data_file(cur + 1_i64, schema, batches, pool, options, pvals, write_stats)
         else
           nil
         end
 
-        attempt = 0
-        loop do
+        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |attempt|
           cur = latest_version if attempt > 0
           next_ver = cur + 1_i64
           actions = [] of DeltaAction
@@ -460,13 +515,8 @@ module Arrow
             is_blind_append: false,
           )
 
-          begin
-            commit_actions(next_ver, actions)
-            return next_ver
-          rescue ex : CommitConflictError
-            attempt += 1
-            raise ex if attempt > max_retries
-          end
+          commit_actions(next_ver, actions)
+          next_ver
         end
       end
 
@@ -482,8 +532,7 @@ module Arrow
           raise Error.new("Cannot remove file from empty Delta table at #{@table_path.inspect}")
         end
 
-        attempt = 0
-        loop do
+        Arrow::Dataset::OCC.retry(max_retries: max_retries) do |_attempt|
           read_ver = latest_version
           next_ver = read_ver + 1_i64
           now_ms = Time.utc.to_unix_ms
@@ -502,13 +551,8 @@ module Arrow
             is_blind_append: false,
           )
 
-          begin
-            commit_actions(next_ver, actions)
-            return next_ver
-          rescue ex : CommitConflictError
-            attempt += 1
-            raise ex if attempt > max_retries
-          end
+          commit_actions(next_ver, actions)
+          next_ver
         end
       end
 
@@ -611,32 +655,41 @@ module Arrow
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool,
         options : Arrow::Parquet::WriterOptions,
-        partition_values : Hash(String, String),
+        partition_values : PartitionValues,
         write_stats : Bool,
       ) : AddAction
-        prefix = if partition_values.empty?
-                   ""
-                 else
-                   partition_values.map { |k, v| "#{k}=#{v}" }.join("/") + "/"
-                 end
+        prefix = Arrow::Dataset::StorePaths.hive_partition_prefix(partition_values)
         rel_path = "#{prefix}part-#{ver_hint.to_s.rjust(5, '0')}-#{UUID.random}.parquet"
+        full_path = data_file_path(rel_path)
 
-        est_rows = batches.sum(&.row_count)
-        init_cap = Math.min(4_194_304, Math.max(65_536, est_rows * Math.max(1, schema.size) * 4))
-        parquet_io = IO::Memory.new(init_cap)
-        Arrow::Parquet::Writer.write_batches(batches, schema, parquet_io, pool, options)
-        parquet_bytes = parquet_io.to_slice
-
-        @store.put(data_file_path(rel_path), parquet_bytes)
-
-        stats_json = write_stats ? DeltaFileStats.from_batches(schema, batches).to_json : nil
+        written_bytes, stats_json = if write_stats
+                                      sz, table_stats = Arrow::Dataset::ParquetIO.write_batches_with_stats(
+                                        @store,
+                                        full_path,
+                                        schema,
+                                        batches,
+                                        pool: pool,
+                                        options: options,
+                                      )
+                                      {sz, DeltaFileStats.from_table_stats(schema, table_stats).to_json}
+                                    else
+                                      sz = Arrow::Dataset::ParquetIO.write_batches(
+                                        @store,
+                                        full_path,
+                                        schema,
+                                        batches,
+                                        pool: pool,
+                                        options: options,
+                                      )
+                                      {sz, nil}
+                                    end
 
         AddAction.new(
           path: rel_path,
-          size: parquet_bytes.size.to_i64,
+          size: written_bytes,
           modification_time: Time.utc.to_unix_ms,
           data_change: true,
-          partition_values: partition_values.dup,
+          partition_values: partition_values,
           stats: stats_json,
         )
       end
@@ -685,50 +738,8 @@ module Arrow
         {json_vers, ckpt_vers}
       end
 
-      private def read_commit_bytes_into(version : Int64, buf : Bytes) : {Bytes, Bytes}
-        path = commit_path(version)
-        {% if flag?(:unix) %}
-          if (ls = @store).is_a?(::ObjectStore::LocalObjectStore) && !ls.io_pool_active?
-            fs_path = ls.resolve(path)
-            fd = LibC.open(fs_path, LibC::O_RDONLY)
-            if fd < 0
-              if Errno.value == Errno::ENOENT
-                raise ::ObjectStore::NotFoundError.new("Object not found in LocalObjectStore: #{path.inspect}")
-              end
-              raise ::File::Error.from_errno("Error opening file", file: fs_path)
-            end
-            begin
-              if LibC.fstat(fd, out st) != 0
-                raise ::File::Error.from_errno("Error stating file", file: fs_path)
-              end
-              sz = st.st_size.to_i32
-              return {Bytes.empty, buf} if sz <= 0
-              if buf.size < sz
-                buf = Bytes.new(Math.max(sz, Math.max(8192, buf.size * 2)))
-              end
-              ptr = buf.to_unsafe
-              total = 0
-              while total < sz
-                n = LibC.read(fd, (ptr + total).as(Void*), (sz - total).to_u64)
-                if n < 0
-                  next if Errno.value == Errno::EINTR
-                  raise ::File::Error.from_errno("Error reading file", file: fs_path)
-                end
-                break if n == 0
-                total += n.to_i32
-              end
-              return {buf[0, total], buf}
-            ensure
-              LibC.close(fd)
-            end
-          end
-        {% end %}
-        {@store.get(path), buf}
-      end
-
-      private def parse_and_apply_ndjson(
+      private def each_ndjson_action(
         raw : Bytes,
-        active : Hash(String, AddAction),
         skip_commit_info : Bool = false,
         &
       ) : Nil
@@ -742,18 +753,29 @@ module Arrow
           pos = line_end + 1
 
           if action = DeltaAction.parse_line_bytes(line_slice, skip_commit_info: skip_commit_info)
-            case action
-            when ProtocolAction
-              yield action, nil, nil
-            when MetadataAction
-              yield nil, action, nil
-            when CommitInfo
-              yield nil, nil, action
-            when AddAction
-              active[action.path] = action
-            when RemoveAction
-              active.delete(action.path)
-            end
+            yield action
+          end
+        end
+      end
+
+      private def parse_and_apply_ndjson(
+        raw : Bytes,
+        active : Hash(String, AddAction),
+        skip_commit_info : Bool = false,
+        &
+      ) : Nil
+        each_ndjson_action(raw, skip_commit_info: skip_commit_info) do |action|
+          case action
+          when ProtocolAction
+            yield action, nil, nil
+          when MetadataAction
+            yield nil, action, nil
+          when CommitInfo
+            yield nil, nil, action
+          when AddAction
+            active[action.path] = action
+          when RemoveAction
+            active.delete(action.path)
           end
         end
       end
@@ -764,20 +786,6 @@ module Arrow
           entries = @store.list(log_dir)
         end
         entries
-      end
-
-      private def find_best_checkpoint(target : Int64) : Int64?
-        if lc = read_last_checkpoint
-          if lc.version <= target && @store.exists?(checkpoint_path(lc.version))
-            return lc.version
-          end
-        end
-        best : Int64? = nil
-        list_checkpoints.each do |cv|
-          break if cv > target
-          best = cv
-        end
-        best
       end
 
       private def apply_actions(

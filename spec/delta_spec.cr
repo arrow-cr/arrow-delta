@@ -1209,6 +1209,215 @@ describe Arrow::Delta do
           schema,
           [Arrow::Predicate.eq("id", 2_i64)],
         ).should be_false
+
+        # Named column projection via Arrow::Dataset::Table#plan_scan / #read_batches
+        col_plan = table.plan_scan(columns: ["region", "id"])
+        col_plan.schema.column_names.should eq(["region", "id"])
+        col_batches = table.read_batches(columns: ["region", "id"], limit: 1_i64, pool: pool)
+        begin
+          col_batches.size.should eq(1)
+          col_batches[0].schema.column_names.should eq(["region", "id"])
+        ensure
+          col_batches.each(&.release)
+        end
+
+        expect_raises(ArgumentError, /both projection and columns/) do
+          table.plan_scan(projection: [0], columns: ["id"])
+        end
+      ensure
+        b0.release
+        b1.release
+      end
+    end
+  end
+
+  it "preserves nil partition values through JSON fast/fallback paths, Hive paths, pruning, and scans" do
+    with_checked_pool do |pool|
+      # 1. FastJson fast path preserves JSON null as nil (never "null")
+      raw_fast = %({"add":{"path":"region=__HIVE_DEFAULT_PARTITION__/p0.parquet","partitionValues":{"region":null,"tier":"gold"},"size":128,"modificationTime":1700000000000,"dataChange":true}})
+      parsed_fast = Arrow::Delta::DeltaAction.parse_line(raw_fast).as(Arrow::Delta::AddAction)
+      parsed_fast.partition_values.has_key?("region").should be_true
+      parsed_fast.partition_values["region"].should be_nil
+      parsed_fast.partition_values["tier"].should eq("gold")
+
+      # Round-trip to_json_line emits JSON null (not "null")
+      json_obj = JSON.parse(parsed_fast.to_json_line)
+      json_obj["add"]["partitionValues"]["region"].raw.should be_nil
+      json_obj["add"]["partitionValues"]["tier"].as_s.should eq("gold")
+
+      # 2. JSON::PullParser fallback path (triggered by escaped key) also preserves JSON null as nil
+      raw_pull = %({"add":{"pa\\u0074h":"region=__HIVE_DEFAULT_PARTITION__/p1.parquet","partitionValues":{"region":null},"size":64,"modificationTime":1700000000000,"dataChange":true}})
+      parsed_pull = Arrow::Delta::DeltaAction.parse_line(raw_pull).as(Arrow::Delta::AddAction)
+      parsed_pull.partition_values.has_key?("region").should be_true
+      parsed_pull.partition_values["region"].should be_nil
+
+      # 3. End-to-end DeltaTable with nil and non-nil partitions
+      store = ObjectStore::MemoryObjectStore.new
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
+      ])
+      data_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      ])
+
+      tbl = Arrow::Delta::DeltaTable.create(store, "lake/null_parts", schema, pool: pool, partition_columns: ["region"])
+
+      b_null = Arrow::RecordBatch.new(data_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+      ] of Arrow::ColumnArray)
+      b_us = Arrow::RecordBatch.new(data_schema, [
+        Arrow::Int64Array.from_values([3_i64, 4_i64], pool: pool),
+      ] of Arrow::ColumnArray)
+
+      begin
+        tbl.append([b_null], pool: pool, schema: data_schema, partition_values: {"region" => nil})
+        tbl.append([b_us], pool: pool, schema: data_schema, partition_values: {"region" => "us"})
+
+        null_add = tbl.active_files.find! { |f| f.partition_values["region"].nil? }
+        us_add = tbl.active_files.find! { |f| f.partition_values["region"] == "us" }
+        null_add.path.should start_with("region=__HIVE_DEFAULT_PARTITION__/")
+        us_add.path.should start_with("region=us/")
+
+        # Cached / DeltaFilePruner.can_prune? semantics on nil partition value
+        Arrow::Delta::DeltaFilePruner.can_prune?(null_add, schema, [Arrow::Predicate.is_null("region")], nil).should be_false
+        Arrow::Delta::DeltaFilePruner.can_prune?(null_add, schema, [Arrow::Predicate.is_not_null("region")], nil).should be_true
+        Arrow::Delta::DeltaFilePruner.can_prune?(null_add, schema, [Arrow::Predicate.eq("region", "null")], nil).should be_true
+        Arrow::Delta::DeltaFilePruner.can_prune?(null_add, schema, [Arrow::Predicate.eq("region", "us")], nil).should be_true
+        Arrow::Delta::DeltaFilePruner.can_prune?(null_add, schema, [Arrow::Predicate.neq("region", "us")], nil).should be_true
+        Arrow::Delta::DeltaFilePruner.can_prune?(us_add, schema, [Arrow::Predicate.is_null("region")], nil).should be_true
+
+        # Uncached raw-stats fast path handles nil partition values identically
+        raw_st = null_add.stats.not_nil!
+        Arrow::Delta::DeltaFilePruner.can_prune_raw_stats?(null_add, raw_st, schema, [Arrow::Predicate.eq("region", "null")]).should be_true
+        Arrow::Delta::DeltaFilePruner.can_prune_raw_stats?(null_add, raw_st, schema, [Arrow::Predicate.is_null("region")]).should be_false
+        Arrow::Delta::DeltaFilePruner.can_prune_raw_stats?(null_add, raw_st, schema, [Arrow::Predicate.is_not_null("region")]).should be_true
+
+        # Table scan with IS NULL reads only the nil-partitioned file and synthesizes nil values
+        m_null = Arrow::Delta::ReadMetrics.new
+        null_rows = tbl.read_batches(predicates: [Arrow::Predicate.is_null("region")], pool: pool, metrics: m_null)
+        begin
+          m_null.files_pruned.should eq(1)
+          null_rows.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 2_i64])
+          null_rows.flat_map { |b| b["region"].as(Arrow::Utf8ViewArray).to_a }.should eq([nil, nil])
+        ensure
+          null_rows.each(&.release)
+        end
+
+        # Table scan with region = "null" prunes BOTH files (nil != "null")
+        m_str_null = Arrow::Delta::ReadMetrics.new
+        str_null_rows = tbl.read_batches(predicates: [Arrow::Predicate.eq("region", "null")], pool: pool, metrics: m_str_null)
+        begin
+          m_str_null.files_pruned.should eq(2)
+          str_null_rows.should be_empty
+        ensure
+          str_null_rows.each(&.release)
+        end
+      ensure
+        b_null.release
+        b_us.release
+      end
+    end
+  end
+
+  it "implements Arrow::Dataset::VersionedTable, shared error markers, and guards pinned handles against writes" do
+    with_checked_pool do |pool|
+      store = ObjectStore::MemoryObjectStore.new
+      log = Arrow::Delta::DeltaLog.new(store, "lake/versioned_guard")
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      ])
+
+      b0 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64], pool: pool)] of Arrow::ColumnArray)
+      b1 = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([2_i64], pool: pool)] of Arrow::ColumnArray)
+
+      begin
+        # Write commits with distinct deterministic CommitInfo timestamps for as_of testing
+        ts0 = 1_700_000_000_000_i64
+        ts1 = 1_700_000_010_000_i64
+        p0 = "part-0.parquet"
+        p1 = "part-1.parquet"
+        sz0 = Arrow::Dataset::ParquetIO.write_batches(store, log.data_file_path(p0), schema, [b0], pool: pool)
+        sz1 = Arrow::Dataset::ParquetIO.write_batches(store, log.data_file_path(p1), schema, [b1], pool: pool)
+
+        log.commit(0_i64, [
+          Arrow::Delta::ProtocolAction.new(1, 2),
+          Arrow::Delta::MetadataAction.from_schema(schema),
+          Arrow::Delta::AddAction.new(p0, sz0, modification_time: ts0),
+          Arrow::Delta::CommitInfo.new(operation: "CREATE TABLE", timestamp: ts0),
+        ] of Arrow::Delta::DeltaAction)
+        log.commit(1_i64, [
+          Arrow::Delta::AddAction.new(p1, sz1, modification_time: ts1),
+          Arrow::Delta::CommitInfo.new(operation: "WRITE", timestamp: ts1, read_version: 0_i64),
+        ] of Arrow::Delta::DeltaAction)
+
+        # Shared error markers
+        conflict_err = Arrow::Delta::CommitConflictError.new(1_i64)
+        conflict_err.is_a?(Arrow::Dataset::ConflictError).should be_true
+        conflict_err.is_a?(Arrow::Dataset::AlreadyExistsError).should be_true
+
+        not_found_err = Arrow::Delta::VersionNotFoundError.new(99_i64)
+        not_found_err.is_a?(Arrow::Dataset::NotFoundError).should be_true
+
+        # VersionedTable conformance
+        live_tbl = Arrow::Delta::DeltaTable.new(log, pool: pool)
+        live_tbl.is_a?(Arrow::Dataset::VersionedTable).should be_true
+        vt : Arrow::Dataset::VersionedTable = live_tbl
+        vt.current_snapshot_id.should eq(1_i64)
+        vt.pinned_snapshot_id.should be_nil
+        vt.pinned?.should be_false
+
+        history = vt.snapshot_history
+        history.size.should eq(2)
+        history[0].id.should eq(0_i64)
+        history[0].timestamp_ms.should eq(ts0)
+        history[0].parent_id.should be_nil
+        history[0].operation.should eq("CREATE TABLE")
+        history[1].id.should eq(1_i64)
+        history[1].timestamp_ms.should eq(ts1)
+        history[1].parent_id.should eq(0_i64)
+        history[1].operation.should eq("WRITE")
+
+        # Time-travel via at_snapshot and as_of
+        snap0_tbl = live_tbl.at_snapshot(0_i64, pool: pool)
+        snap0_tbl.pinned?.should be_true
+        snap0_tbl.pinned_snapshot_id.should eq(0_i64)
+        snap0_tbl.current_snapshot_id.should eq(0_i64)
+
+        as_of_mid = live_tbl.as_of(ts0 + 5_000_i64, pool: pool)
+        as_of_mid.pinned?.should be_true
+        as_of_mid.pinned_snapshot_id.should eq(0_i64)
+
+        as_of_latest = live_tbl.as_of(ts1 + 1_000_i64, pool: pool)
+        as_of_latest.pinned_snapshot_id.should eq(1_i64)
+
+        expect_raises(Arrow::Delta::VersionNotFoundError) do
+          live_tbl.as_of(ts0 - 1_i64, pool: pool)
+        end
+
+        # Pinned-handle write guards prevent all mutating operations
+        expect_raises(Arrow::Delta::Error, /pinned/) { snap0_tbl.append([b1], pool: pool) }
+        expect_raises(Arrow::Delta::Error, /pinned/) do
+          stream = Arrow::ArrayBatchStream.new(schema, [b1.retain])
+          begin
+            snap0_tbl.append_stream(stream, pool: pool)
+          ensure
+            stream.close
+          end
+        end
+        expect_raises(Arrow::Delta::Error, /pinned/) { snap0_tbl.overwrite([b1], pool: pool) }
+        expect_raises(Arrow::Delta::Error, /pinned/) { snap0_tbl.delete(p0, pool: pool) }
+        expect_raises(Arrow::Delta::Error, /pinned/) { snap0_tbl.remove(p0, pool: pool) }
+        expect_raises(Arrow::Delta::Error, /pinned/) { snap0_tbl.vacuum(retention: 0.seconds, pool: pool) }
+
+        # Reads and refresh on pinned handle continue working cleanly
+        snap0_tbl.refresh(pool: pool).version.should eq(0_i64)
+        r0 = snap0_tbl.read_batches(pool: pool)
+        begin
+          r0.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64])
+        ensure
+          r0.each(&.release)
+        end
       ensure
         b0.release
         b1.release

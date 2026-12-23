@@ -5,6 +5,23 @@ require "./schema_codec"
 
 module Arrow
   module Delta
+    alias PartitionValues = Hash(String, String?)
+    alias PartitionValuesInput = Hash(String, String?) | Hash(String, String) | Hash(String, Nil)
+
+    def self.normalize_partition_values(
+      pv : PartitionValuesInput,
+      dup : Bool = false,
+    ) : PartitionValues
+      case pv
+      when Hash(String, String?)
+        dup ? pv.dup : pv
+      else
+        out = Hash(String, String?).new(initial_capacity: pv.size)
+        pv.each { |k, v| out[k] = v }
+        out
+      end
+    end
+
     # Storage format descriptor inside a Delta `MetadataAction`.
     struct Format
       getter provider : String
@@ -78,49 +95,35 @@ module Arrow
       end
 
       # Fast zero-lexer byte-slice parser for Delta NDJSON lines (`add` & `remove`
-      # on the hot path, with `memchr`-chunked string unescaping for `stats` and
-      # automatic fallback to `JSON::PullParser` for `protocol`/`metaData`/`commitInfo`
-      # or complex/escaped JSON).
+      # on the hot path via `Arrow::Dataset::FastJson`, with automatic fallback
+      # to `JSON::PullParser` for `protocol`/`metaData`/`commitInfo` or complex JSON).
       def self.parse_line_bytes(bytes : Bytes, skip_commit_info : Bool = false) : DeltaAction?
         ptr = bytes.to_unsafe
         len = bytes.size
-        i = 0
-        while i < len && ws_byte?(ptr[i])
-          i += 1
-        end
+        i = Arrow::Dataset::FastJson.skip_ws(ptr, 0, len)
         return nil if i >= len
 
         unless ptr[i] == '{'.ord.to_u8
           raise Error.new("Invalid Delta log entry (expected JSON object): #{String.new(bytes).strip.inspect}")
         end
 
-        j = i + 1
-        while j < len && ws_byte?(ptr[j])
-          j += 1
-        end
+        j = Arrow::Dataset::FastJson.skip_ws(ptr, i + 1, len)
         return nil if j < len && ptr[j] == '}'.ord.to_u8
 
-        if j < len && ptr[j] == '"'.ord.to_u8
-          ks = j + 1
-          ke = ks
-          while ke < len && ptr[ke] != '"'.ord.to_u8 && ptr[ke] != '\\'.ord.to_u8
-            ke += 1
+        if key_span = Arrow::Dataset::FastJson.read_key_span(ptr, j, len)
+          ks, klen, after_key = key_span
+          # Skip commitInfo on intermediate commits during snapshot replay
+          if skip_commit_info && Arrow::Dataset::FastJson.match_key?(ptr, ks, klen, "commitInfo")
+            return nil
           end
-          if ke < len && ptr[ke] == '"'.ord.to_u8
-            klen = ke - ks
-            # Skip commitInfo on intermediate commits during snapshot replay
-            if skip_commit_info && klen == 10 && match_key?(ptr + ks, "commitInfo")
-              return nil
+          # Fast path for `add` (the 99% action in Delta logs)
+          if Arrow::Dataset::FastJson.match_key?(ptr, ks, klen, "add")
+            if act = try_parse_add_fast(ptr, after_key, len)
+              return act
             end
-            # Fast path for `add` (the 99% action in Delta logs)
-            if klen == 3 && ptr[ks] == 'a'.ord.to_u8 && ptr[ks + 1] == 'd'.ord.to_u8 && ptr[ks + 2] == 'd'.ord.to_u8
-              if act = try_parse_add_fast(ptr, ke + 1, len)
-                return act
-              end
-            elsif klen == 6 && match_key?(ptr + ks, "remove")
-              if act = try_parse_remove_fast(ptr, ke + 1, len)
-                return act
-              end
+          elsif Arrow::Dataset::FastJson.match_key?(ptr, ks, klen, "remove")
+            if act = try_parse_remove_fast(ptr, after_key, len)
+              return act
             end
           end
         end
@@ -128,28 +131,13 @@ module Arrow
         parse_line_pull(String.new(bytes))
       end
 
-      @[AlwaysInline]
-      private def self.ws_byte?(b : UInt8) : Bool
-        b == ' '.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
-      end
-
-      @[AlwaysInline]
-      private def self.match_key?(p : Pointer(UInt8), s : String) : Bool
-        Arrow::AlignedLibC.memcmp(p.as(Void*), s.to_unsafe.as(Void*), s.bytesize.to_u64) == 0
-      end
-
       # Fast byte-pointer parser for `{"add":{...}}`. Returns `nil` to fall back
       # to `JSON::PullParser` on any unexpected syntax or error.
       private def self.try_parse_add_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : AddAction?
-        i = pos
-        while i < len && ws_byte?(ptr[i])
-          i += 1
-        end
+        fj = Arrow::Dataset::FastJson
+        i = fj.skip_ws(ptr, pos, len)
         return nil unless i < len && ptr[i] == ':'.ord.to_u8
-        i += 1
-        while i < len && ws_byte?(ptr[i])
-          i += 1
-        end
+        i = fj.skip_ws(ptr, i + 1, len)
         return nil unless i < len && ptr[i] == '{'.ord.to_u8
         i += 1
 
@@ -157,86 +145,65 @@ module Arrow
         size : Int64? = nil
         mod_time = 0_i64
         data_change = true
-        pvals : Hash(String, String)? = nil
+        pvals : PartitionValues? = nil
         stats : String? = nil
 
         while i < len
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
+          i = fj.skip_ws(ptr, i, len)
           return nil if i >= len
           if ptr[i] == '}'.ord.to_u8
             i += 1
             break
           end
           if ptr[i] == ','.ord.to_u8
-            i += 1
-            while i < len && ws_byte?(ptr[i])
-              i += 1
-            end
+            i = fj.skip_ws(ptr, i + 1, len)
           end
-          return nil unless i < len && ptr[i] == '"'.ord.to_u8
 
-          ks = i + 1
-          ke = ks
-          while ke < len && ptr[ke] != '"'.ord.to_u8 && ptr[ke] != '\\'.ord.to_u8
-            ke += 1
-          end
-          return nil unless ke < len && ptr[ke] == '"'.ord.to_u8
-          klen = ke - ks
-          i = ke + 1
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
+          key_span = fj.read_key_span(ptr, i, len)
+          return nil unless key_span
+          ks, klen, i = key_span
+          i = fj.skip_ws(ptr, i, len)
           return nil unless i < len && ptr[i] == ':'.ord.to_u8
-          i += 1
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
+          i = fj.skip_ws(ptr, i + 1, len)
           return nil if i >= len
 
-          if klen == 4 && match_key?(ptr + ks, "path")
-            s, ni = read_json_string_fast(ptr, i, len)
-            return nil unless s
-            path = s
+          if fj.match_key?(ptr, ks, klen, "path")
+            res = fj.read_string(ptr, i, len)
+            return nil unless res
+            path, i = res
+          elsif fj.match_key?(ptr, ks, klen, "size")
+            res = fj.read_i64(ptr, i, len)
+            return nil unless res
+            size, i = res
+          elsif fj.match_key?(ptr, ks, klen, "modificationTime")
+            res = fj.read_i64(ptr, i, len)
+            return nil unless res
+            mod_time, i = res
+          elsif fj.match_key?(ptr, ks, klen, "dataChange")
+            res = fj.read_bool(ptr, i, len)
+            return nil unless res
+            data_change, i = res
+          elsif fj.match_key?(ptr, ks, klen, "stats")
+            st, ni, ok = fj.read_nullable_string(ptr, i, len)
+            return nil unless ok
+            stats = st
             i = ni
-          elsif klen == 4 && match_key?(ptr + ks, "size")
-            v, ni = read_json_i64_fast(ptr, i, len)
-            return nil unless v
-            size = v
-            i = ni
-          elsif klen == 16 && match_key?(ptr + ks, "modificationTime")
-            v, ni = read_json_i64_fast(ptr, i, len)
-            return nil unless v
-            mod_time = v
-            i = ni
-          elsif klen == 10 && match_key?(ptr + ks, "dataChange")
-            b, ni = read_json_bool_fast(ptr, i, len)
-            return nil if b.nil?
-            data_change = b
-            i = ni
-          elsif klen == 5 && match_key?(ptr + ks, "stats")
-            if ptr[i] == 'n'.ord.to_u8 && i + 4 <= len && match_key?(ptr + i, "null")
-              stats = nil
-              i += 4
-            else
-              s, ni = read_json_string_fast(ptr, i, len)
-              return nil unless s
-              stats = s
-              i = ni
-            end
-          elsif klen == 15 && match_key?(ptr + ks, "partitionValues")
-            pv, ni = read_json_string_map_fast(ptr, i, len)
-            return nil unless pv
-            pvals = pv
-            i = ni
+          elsif fj.match_key?(ptr, ks, klen, "partitionValues")
+            res = fj.read_string_map(ptr, i, len)
+            return nil unless res
+            pvals, i = res
           else
             # Unknown field: skip cleanly or fall back
-            ni = skip_json_val_fast(ptr, i, len)
-            return nil if ni < 0
+            ni = fj.skip_value(ptr, i, len)
+            return nil unless ni
             i = ni
           end
         end
+
+        i = fj.skip_ws(ptr, i, len)
+        return nil unless i < len && ptr[i] == '}'.ord.to_u8
+        i = fj.skip_ws(ptr, i + 1, len)
+        return nil unless i == len
 
         return nil unless path && size
         AddAction.new(
@@ -244,21 +211,16 @@ module Arrow
           size: size,
           modification_time: mod_time,
           data_change: data_change,
-          partition_values: pvals || {} of String => String,
+          partition_values: pvals || {} of String => String?,
           stats: stats,
         )
       end
 
       private def self.try_parse_remove_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : RemoveAction?
-        i = pos
-        while i < len && ws_byte?(ptr[i])
-          i += 1
-        end
+        fj = Arrow::Dataset::FastJson
+        i = fj.skip_ws(ptr, pos, len)
         return nil unless i < len && ptr[i] == ':'.ord.to_u8
-        i += 1
-        while i < len && ws_byte?(ptr[i])
-          i += 1
-        end
+        i = fj.skip_ws(ptr, i + 1, len)
         return nil unless i < len && ptr[i] == '{'.ord.to_u8
         i += 1
 
@@ -267,260 +229,50 @@ module Arrow
         data_change = true
 
         while i < len
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
+          i = fj.skip_ws(ptr, i, len)
           return nil if i >= len
           if ptr[i] == '}'.ord.to_u8
             i += 1
             break
           end
           if ptr[i] == ','.ord.to_u8
-            i += 1
-            while i < len && ws_byte?(ptr[i])
-              i += 1
-            end
+            i = fj.skip_ws(ptr, i + 1, len)
           end
-          return nil unless i < len && ptr[i] == '"'.ord.to_u8
 
-          ks = i + 1
-          ke = ks
-          while ke < len && ptr[ke] != '"'.ord.to_u8 && ptr[ke] != '\\'.ord.to_u8
-            ke += 1
-          end
-          return nil unless ke < len && ptr[ke] == '"'.ord.to_u8
-          klen = ke - ks
-          i = ke + 1
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
+          key_span = fj.read_key_span(ptr, i, len)
+          return nil unless key_span
+          ks, klen, i = key_span
+          i = fj.skip_ws(ptr, i, len)
           return nil unless i < len && ptr[i] == ':'.ord.to_u8
-          i += 1
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
+          i = fj.skip_ws(ptr, i + 1, len)
           return nil if i >= len
 
-          if klen == 4 && match_key?(ptr + ks, "path")
-            s, ni = read_json_string_fast(ptr, i, len)
-            return nil unless s
-            path = s
-            i = ni
-          elsif klen == 17 && match_key?(ptr + ks, "deletionTimestamp")
-            v, ni = read_json_i64_fast(ptr, i, len)
-            return nil unless v
-            del_ts = v
-            i = ni
-          elsif klen == 10 && match_key?(ptr + ks, "dataChange")
-            b, ni = read_json_bool_fast(ptr, i, len)
-            return nil if b.nil?
-            data_change = b
-            i = ni
+          if fj.match_key?(ptr, ks, klen, "path")
+            res = fj.read_string(ptr, i, len)
+            return nil unless res
+            path, i = res
+          elsif fj.match_key?(ptr, ks, klen, "deletionTimestamp")
+            res = fj.read_i64(ptr, i, len)
+            return nil unless res
+            del_ts, i = res
+          elsif fj.match_key?(ptr, ks, klen, "dataChange")
+            res = fj.read_bool(ptr, i, len)
+            return nil unless res
+            data_change, i = res
           else
-            ni = skip_json_val_fast(ptr, i, len)
-            return nil if ni < 0
+            ni = fj.skip_value(ptr, i, len)
+            return nil unless ni
             i = ni
           end
         end
+
+        i = fj.skip_ws(ptr, i, len)
+        return nil unless i < len && ptr[i] == '}'.ord.to_u8
+        i = fj.skip_ws(ptr, i + 1, len)
+        return nil unless i == len
 
         return nil unless path
         RemoveAction.new(path: path, deletion_timestamp: del_ts, data_change: data_change)
-      end
-
-      # Reads a JSON string at `ptr[pos] == '"'`, fast-pathing unescaped strings and
-      # chunk-copying common `\"`/`\\`/`\n`/`\t`/`\r`/`\/` escapes (falling back to
-      # `nil` on `\uXXXX` so `JSON::PullParser` handles surrogate pairs).
-      private def self.read_json_string_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {String?, Int32}
-        return {nil, pos} unless pos < len && ptr[pos] == '"'.ord.to_u8
-        start = pos + 1
-        i = start
-        has_escape = false
-        while i < len
-          b = ptr[i]
-          if b == '"'.ord.to_u8
-            unless has_escape
-              return {String.new(Bytes.new(ptr + start, i - start)), i + 1}
-            end
-            # Unescape with chunked memcpy
-            max_len = i - start
-            out_str = String.new(max_len) do |out_buf|
-              wp = out_buf
-              seg = start
-              p = start
-              while p < i
-                if ptr[p] == '\\'.ord.to_u8
-                  if p > seg
-                    chunk = p - seg
-                    Arrow::AlignedLibC.memcpy(wp.as(Void*), (ptr + seg).as(Void*), chunk.to_u64)
-                    wp += chunk
-                  end
-                  p += 1
-                  return {nil, pos} if p >= i
-                  esc = ptr[p]
-                  case esc
-                  when '"'.ord.to_u8, '\\'.ord.to_u8, '/'.ord.to_u8
-                    wp.value = esc
-                  when 'n'.ord.to_u8 then wp.value = '\n'.ord.to_u8
-                  when 'r'.ord.to_u8 then wp.value = '\r'.ord.to_u8
-                  when 't'.ord.to_u8 then wp.value = '\t'.ord.to_u8
-                  when 'b'.ord.to_u8 then wp.value = '\b'.ord.to_u8
-                  when 'f'.ord.to_u8 then wp.value = '\f'.ord.to_u8
-                  else
-                    # `\uXXXX` -> bail to JSON::PullParser
-                    return {nil, pos}
-                  end
-                  wp += 1
-                  p += 1
-                  seg = p
-                else
-                  p += 1
-                end
-              end
-              if i > seg
-                chunk = i - seg
-                Arrow::AlignedLibC.memcpy(wp.as(Void*), (ptr + seg).as(Void*), chunk.to_u64)
-                wp += chunk
-              end
-              {(wp - out_buf).to_i32, 0}
-            end
-            return {out_str, i + 1}
-          elsif b == '\\'.ord.to_u8
-            has_escape = true
-            return {nil, pos} if i + 1 >= len || ptr[i + 1] == 'u'.ord.to_u8
-            i += 2
-          elsif b < 0x20_u8
-            return {nil, pos}
-          else
-            i += 1
-          end
-        end
-        {nil, pos}
-      end
-
-      private def self.read_json_i64_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Int64?, Int32}
-        i = pos
-        neg = false
-        if i < len && ptr[i] == '-'.ord.to_u8
-          neg = true
-          i += 1
-        end
-        start = i
-        acc = 0_u64
-        while i < len
-          b = ptr[i]
-          break if b < '0'.ord.to_u8 || b > '9'.ord.to_u8
-          return {nil, pos} if acc > 922337203685477580_u64
-          acc = acc * 10_u64 + (b - '0'.ord.to_u8).to_u64
-          i += 1
-        end
-        return {nil, pos} if i == start
-        val = if neg
-                return {Int64::MIN, i} if acc == 9223372036854775808_u64
-                return {nil, pos} if acc > 9223372036854775807_u64
-                -(acc.to_i64)
-              else
-                return {nil, pos} if acc > 9223372036854775807_u64
-                acc.to_i64
-              end
-        {val, i}
-      end
-
-      private def self.read_json_bool_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Bool?, Int32}
-        if pos + 4 <= len && match_key?(ptr + pos, "true")
-          {true, pos + 4}
-        elsif pos + 5 <= len && match_key?(ptr + pos, "false")
-          {false, pos + 5}
-        else
-          {nil, pos}
-        end
-      end
-
-      private def self.read_json_string_map_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Hash(String, String)?, Int32}
-        return {nil, pos} unless pos < len && ptr[pos] == '{'.ord.to_u8
-        i = pos + 1
-        map = Hash(String, String).new
-        while i < len
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
-          return {nil, pos} if i >= len
-          if ptr[i] == '}'.ord.to_u8
-            return {map, i + 1}
-          end
-          if ptr[i] == ','.ord.to_u8
-            i += 1
-            while i < len && ws_byte?(ptr[i])
-              i += 1
-            end
-          end
-          k, ni = read_json_string_fast(ptr, i, len)
-          return {nil, pos} unless k
-          i = ni
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
-          return {nil, pos} unless i < len && ptr[i] == ':'.ord.to_u8
-          i += 1
-          while i < len && ws_byte?(ptr[i])
-            i += 1
-          end
-          return {nil, pos} if i >= len
-          if ptr[i] == '"'.ord.to_u8
-            v, ni2 = read_json_string_fast(ptr, i, len)
-            return {nil, pos} unless v
-            map[k] = v
-            i = ni2
-          else
-            return {nil, pos}
-          end
-        end
-        {nil, pos}
-      end
-
-      private def self.skip_json_val_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32
-        return -1 if pos >= len
-        b = ptr[pos]
-        if b == '"'.ord.to_u8
-          i = pos + 1
-          while i < len
-            c = ptr[i]
-            return i + 1 if c == '"'.ord.to_u8
-            if c == '\\'.ord.to_u8
-              i += 2
-            else
-              i += 1
-            end
-          end
-          -1
-        elsif b == '{'.ord.to_u8 || b == '['.ord.to_u8
-          depth = 1
-          i = pos + 1
-          while i < len && depth > 0
-            c = ptr[i]
-            if c == '"'.ord.to_u8
-              ni = skip_json_val_fast(ptr, i, len)
-              return -1 if ni < 0
-              i = ni
-            elsif c == '{'.ord.to_u8 || c == '['.ord.to_u8
-              depth += 1
-              i += 1
-            elsif c == '}'.ord.to_u8 || c == ']'.ord.to_u8
-              depth -= 1
-              i += 1
-            else
-              i += 1
-            end
-          end
-          depth == 0 ? i : -1
-        else
-          i = pos
-          while i < len
-            c = ptr[i]
-            break if c == ','.ord.to_u8 || c == '}'.ord.to_u8 || c == ']'.ord.to_u8 || ws_byte?(c)
-            i += 1
-          end
-          i
-        end
       end
 
       private def self.parse_line_pull(line : String) : DeltaAction?
@@ -587,7 +339,23 @@ module Arrow
             map[k] = parser.read_string
           when .null?
             parser.read_null
-            map[k] = "null"
+          else
+            map[k] = parser.read_raw
+          end
+        end
+        map
+      end
+
+      private def self.read_nullable_string_map(parser : JSON::PullParser) : PartitionValues
+        map = Hash(String, String?).new
+        return map unless parser.kind.begin_object?
+        parser.read_object do |k|
+          case parser.kind
+          when .string?
+            map[k] = parser.read_string
+          when .null?
+            parser.read_null
+            map[k] = nil
           else
             map[k] = parser.read_raw
           end
@@ -693,7 +461,7 @@ module Arrow
         size : Int64? = nil
         mod_time = 0_i64
         data_change = true
-        pvals : Hash(String, String)? = nil
+        pvals : PartitionValues? = nil
         stats : String? = nil
 
         parser.read_object do |k|
@@ -708,7 +476,7 @@ module Arrow
             data_change = parser.kind.bool? ? parser.read_bool : (parser.skip; true)
           when "partitionValues"
             if parser.kind.begin_object?
-              pvals = read_string_map(parser)
+              pvals = read_nullable_string_map(parser)
             else
               parser.skip
             end
@@ -727,7 +495,7 @@ module Arrow
           size: size,
           modification_time: mod_time,
           data_change: data_change,
-          partition_values: pvals || {} of String => String,
+          partition_values: pvals || {} of String => String?,
           stats: stats,
         )
       end
@@ -944,7 +712,7 @@ module Arrow
       getter size : Int64
       getter modification_time : Int64
       getter? data_change : Bool
-      getter partition_values : Hash(String, String)
+      getter partition_values : PartitionValues
       getter stats : String?
 
       def initialize(
@@ -952,9 +720,10 @@ module Arrow
         @size : Int64,
         @modification_time : Int64 = Time.utc.to_unix_ms,
         @data_change : Bool = true,
-        @partition_values : Hash(String, String) = {} of String => String,
+        partition_values : PartitionValuesInput = {} of String => String?,
         @stats : String? = nil,
       )
+        @partition_values = Delta.normalize_partition_values(partition_values)
       end
 
       def action_type : String

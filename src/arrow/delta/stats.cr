@@ -229,7 +229,12 @@ module Arrow
       # `Arrow::Stats::Collector.collect` (zero `MemoryPool` allocations and
       # zero per-row heap allocations).
       def self.from_batches(schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : DeltaFileStats
-        table_stats = Arrow::Stats::Collector.collect(schema, batches)
+        from_table_stats(schema, Arrow::Stats::Collector.collect(schema, batches))
+      end
+
+      # Converts pre-collected `Arrow::Stats::TableStats` into standard Delta JSON
+      # statistics (`numRecords`, `minValues`, `maxValues`, `nullCount`).
+      def self.from_table_stats(schema : Arrow::Schema, table_stats : Arrow::Stats::TableStats) : DeltaFileStats
         mins = Hash(String, JSON::Any).new(initial_capacity: schema.size)
         maxs = Hash(String, JSON::Any).new(initial_capacity: schema.size)
         nulls = Hash(String, Int64).new(initial_capacity: schema.size)
@@ -307,92 +312,6 @@ module Arrow
     module DeltaFilePruner
       extend self
 
-      def collect_predicate_columns(predicates : Array(FilePredicate)) : Set(String)
-        cols = Set(String).new
-        predicates.each(&.collect_columns(cols))
-        cols
-      end
-
-      # Coerces ISO-string literals targeting `Date32` or `Timestamp` columns
-      # into their canonical integer representations so `Arrow::Stats::Pruner`
-      # and `Arrow::Parquet::RowGroupPruner` can prune both partition values and
-      # statistics uniformly. Zero-alloc fast path when no rewrite is needed.
-      def normalize_predicates(
-        predicates : Array(FilePredicate),
-        schema : Arrow::Schema,
-      ) : Array(FilePredicate)
-        return predicates if predicates.empty?
-        rewritten : Array(FilePredicate)? = nil
-        predicates.each_with_index do |p, idx|
-          np = normalize_predicate(p, schema)
-          if rewritten
-            rewritten << np
-          elsif !np.same?(p)
-            arr = Array(FilePredicate).new(predicates.size)
-            idx.times { |j| arr << predicates[j] }
-            arr << np
-            rewritten = arr
-          end
-        end
-        rewritten || predicates
-      end
-
-      private def normalize_predicate(pred : FilePredicate, schema : Arrow::Schema) : FilePredicate
-        case pred.kind
-        when .compare?
-          val = pred.value
-          return pred unless val.is_a?(String)
-          idx = schema.index_of?(pred.column)
-          return pred unless idx
-          dt = schema[idx].data_type
-          return pred unless dt.kind.date32? || dt.kind.timestamp?
-          parsed = Arrow::Predicate.parse_partition_value(val, dt)
-          return pred if parsed.nil?
-          FilePredicate.new(pred.kind, column: pred.column, op: pred.op, value: parsed)
-        when .in_list?
-          vals = pred.values
-          return pred unless vals && !vals.empty?
-          idx = schema.index_of?(pred.column)
-          return pred unless idx
-          dt = schema[idx].data_type
-          return pred unless dt.kind.date32? || dt.kind.timestamp?
-          any_changed = false
-          new_vals = vals.map do |v|
-            if v.is_a?(String)
-              parsed = Arrow::Predicate.parse_partition_value(v, dt)
-              if !parsed.nil?
-                any_changed = true
-                next parsed
-              end
-            end
-            v
-          end
-          return pred unless any_changed
-          FilePredicate.new(pred.kind, column: pred.column, values: new_vals, negated: pred.negated?)
-        when .and?
-          l = pred.left
-          r = pred.right
-          return pred unless l && r
-          nl = normalize_predicate(l, schema)
-          nr = normalize_predicate(r, schema)
-          (nl.same?(l) && nr.same?(r)) ? pred : FilePredicate.and(nl, nr)
-        when .or?
-          l = pred.left
-          r = pred.right
-          return pred unless l && r
-          nl = normalize_predicate(l, schema)
-          nr = normalize_predicate(r, schema)
-          (nl.same?(l) && nr.same?(r)) ? pred : FilePredicate.or(nl, nr)
-        when .not?
-          inner = pred.left
-          return pred unless inner
-          ni = normalize_predicate(inner, schema)
-          ni.same?(inner) ? pred : FilePredicate.not(ni)
-        else
-          pred
-        end
-      end
-
       def can_prune?(
         add : AddAction,
         schema : Arrow::Schema,
@@ -403,17 +322,11 @@ module Arrow
       ) : Bool
         return false if predicates.empty?
 
-        norm_preds = normalized ? predicates : normalize_predicates(predicates, schema)
-        pvals : Hash(String, String?)? = if add.partition_values.empty?
-          nil
-        else
-          h = Hash(String, String?).new(initial_capacity: add.partition_values.size)
-          add.partition_values.each { |k, v| h[k] = v }
-          h
-        end
+        norm_preds = normalized ? predicates : Arrow::Predicate.normalize_for_schema(predicates, schema)
+        pvals : PartitionValues? = add.partition_values.empty? ? nil : add.partition_values
 
         cols = if st = stats
-                 st.to_column_stats(schema, pred_columns || collect_predicate_columns(norm_preds))
+                 st.to_column_stats(schema, pred_columns || Arrow::Predicate.collect_columns(norm_preds))
                else
                  {} of String => Arrow::Stats::ColumnStats
                end
@@ -431,7 +344,7 @@ module Arrow
       # Zero-allocation byte-scanner fast path for evaluating `predicates` against
       # raw Delta `add.stats` JSON strings without allocating `JSON::Lexer`, `Hash`,
       # `String` keys, or `JSON::Any`. Falls back to parsed stats + `Arrow::Stats::Pruner`
-      # on `IS NULL` / `IS NOT NULL` / `NOT` or escaped JSON constructs.
+      # on `IS NULL` / `IS NOT NULL` / `NOT`.
       def can_prune_raw_stats?(
         add : AddAction,
         raw_stats : String,
@@ -440,8 +353,10 @@ module Arrow
       ) : Bool
         return false if predicates.empty?
         bytes = raw_stats.to_slice
-        min_range = find_json_object_section(bytes, "minValues".to_slice)
-        max_range = find_json_object_section(bytes, "maxValues".to_slice)
+        ptr = bytes.to_unsafe
+        n = bytes.size
+        min_range = Arrow::Dataset::FastJson.find_object_section(ptr, n, "minValues")
+        max_range = Arrow::Dataset::FastJson.find_object_section(ptr, n, "maxValues")
 
         predicates.any? do |pred|
           raw_predicate_prunes?(add, raw_stats, bytes, min_range, max_range, schema, pred)
@@ -504,7 +419,9 @@ module Arrow
         col_idx = schema.index_of?(col_name)
         dt = col_idx ? schema[col_idx].data_type : nil
 
-        if pval = add.partition_values[col_name]?
+        if add.partition_values.has_key?(col_name)
+          pval = add.partition_values[col_name]
+          return true if pval.nil?
           pv_val : PredicateValue = dt ? Arrow::Predicate.parse_partition_value(pval, dt) : pval
           target_val : PredicateValue = if val.is_a?(String) && dt && (dt.kind.date32? || dt.kind.timestamp?)
             Arrow::Predicate.parse_partition_value(val, dt) || val
@@ -517,10 +434,10 @@ module Arrow
         end
 
         return false unless dt && min_range && max_range
-        col_bytes = col_name.to_slice
-        min_tok = find_json_field_value(bytes, min_range[0], min_range[1], col_bytes)
+        ptr = bytes.to_unsafe
+        min_tok = Arrow::Dataset::FastJson.find_field_value(ptr, min_range[0], min_range[1], col_name)
         return false unless min_tok
-        max_tok = find_json_field_value(bytes, max_range[0], max_range[1], col_bytes)
+        max_tok = Arrow::Dataset::FastJson.find_field_value(ptr, max_range[0], max_range[1], col_name)
         return false unless max_tok
 
         pruned_by_raw_json_tokens?(bytes, min_tok, max_tok, dt, op, val)
@@ -540,30 +457,36 @@ module Arrow
         # Null literal
         return false if bytes[ms] == 'n'.ord.to_u8 || bytes[xs] == 'n'.ord.to_u8
 
+        ptr = bytes.to_unsafe
+        fj = Arrow::Dataset::FastJson
+
         case dt.kind
         when .int8?, .int16?, .int32?, .int64?, .timestamp?, .duration?
-          lo = parse_i64_slice(bytes, ms, me) || return false
-          hi = parse_i64_slice(bytes, xs, xe) || return false
-          iv = to_i64?(val) || (val.is_a?(String) && dt.kind.timestamp? ? Arrow::Predicate.parse_partition_value(val, dt).as?(Int64) : nil) || return false
-          prune_range?(lo, hi, iv, op)
+          lo_res = fj.read_i64(ptr, ms, me)
+          hi_res = fj.read_i64(ptr, xs, xe)
+          return false unless lo_res && lo_res[1] == me && hi_res && hi_res[1] == xe
+          target : PredicateValue = if val.is_a?(String) && dt.kind.timestamp?
+            Arrow::Predicate.parse_partition_value(val, dt) || return false
+          else
+            val
+          end
+          Arrow::Stats::Pruner.can_prune_bounds?(op, target, lo_res[0], hi_res[0])
         when .uint8?, .uint16?, .uint32?, .uint64?
-          lo = parse_i64_slice(bytes, ms, me) || return false
-          hi = parse_i64_slice(bytes, xs, xe) || return false
-          return false if lo < 0_i64 || hi < 0_i64
-          uv = to_u64?(val) || return false
-          prune_range?(lo.to_u64, hi.to_u64, uv, op)
+          lo_res = fj.read_i64(ptr, ms, me)
+          hi_res = fj.read_i64(ptr, xs, xe)
+          return false unless lo_res && lo_res[1] == me && hi_res && hi_res[1] == xe
+          return false if lo_res[0] < 0_i64 || hi_res[0] < 0_i64
+          Arrow::Stats::Pruner.can_prune_bounds?(op, val, lo_res[0].to_u64, hi_res[0].to_u64)
         when .float32?, .float64?
-          lo = parse_f64_slice(bytes, ms, me) || return false
-          hi = parse_f64_slice(bytes, xs, xe) || return false
-          fv = to_f64?(val) || return false
-          return false if lo.nan? || hi.nan? || fv.nan?
-          prune_range?(lo, hi, fv, op)
+          lo_res = fj.read_f64(ptr, ms, me)
+          hi_res = fj.read_f64(ptr, xs, xe)
+          return false unless lo_res && lo_res[1] == me && hi_res && hi_res[1] == xe
+          Arrow::Stats::Pruner.can_prune_bounds?(op, val, lo_res[0], hi_res[0])
         when .boolean?
-          b_lo = parse_bool_slice(bytes, ms, me)
-          b_hi = parse_bool_slice(bytes, xs, xe)
-          vb = val.as?(Bool)
-          return false if b_lo.nil? || b_hi.nil? || vb.nil?
-          prune_range?(b_lo ? 1 : 0, b_hi ? 1 : 0, vb ? 1 : 0, op)
+          lo_res = fj.read_bool(ptr, ms, me)
+          hi_res = fj.read_bool(ptr, xs, xe)
+          return false unless lo_res && lo_res[1] == me && hi_res && hi_res[1] == xe
+          Arrow::Stats::Pruner.can_prune_bounds?(op, val, lo_res[0], hi_res[0])
         when .utf8_view?
           sv = val.as?(String)
           return false unless sv
@@ -572,296 +495,39 @@ module Arrow
           lo_slice = bytes[ms + 1, me - ms - 2]
           hi_slice = bytes[xs + 1, xe - xs - 2]
           if lo_slice.includes?('\\'.ord.to_u8) || hi_slice.includes?('\\'.ord.to_u8)
-            lo_s = String.from_json(String.new(bytes[ms, me - ms]))
-            hi_s = String.from_json(String.new(bytes[xs, xe - xs]))
-            return prune_range?(lo_s, hi_s, sv, op)
+            lo_res = fj.read_string(ptr, ms, me)
+            hi_res = fj.read_string(ptr, xs, xe)
+            return false unless lo_res && lo_res[1] == me && hi_res && hi_res[1] == xe
+            return Arrow::Stats::Pruner.can_prune_bounds?(op, sv, lo_res[0], hi_res[0])
           end
-          val_slice = sv.to_slice
-          cmp_lo = compare_slices(val_slice, lo_slice)
-          cmp_hi = compare_slices(val_slice, hi_slice)
-          case op
-          when .eq?  then cmp_lo < 0 || cmp_hi > 0
-          when .neq? then cmp_lo == 0 && cmp_hi == 0
-          when .lt?  then cmp_lo <= 0
-          when .lte? then cmp_lo < 0
-          when .gt?  then cmp_hi >= 0
-          when .gte? then cmp_hi > 0
-          else            false
-          end
+          Arrow::Stats::Pruner.can_prune_bounds?(op, sv, lo_slice, hi_slice)
         when .date32?
-          lo = parse_i64_slice(bytes, ms, me) || begin
-            if bytes[ms] == '"'.ord.to_u8 && bytes[me - 1] == '"'.ord.to_u8
-              Arrow::Predicate.parse_partition_value(String.new(bytes[ms + 1, me - ms - 2]), dt).as?(Int32).try(&.to_i64)
-            end
-          end
-          hi = parse_i64_slice(bytes, xs, xe) || begin
-            if bytes[xs] == '"'.ord.to_u8 && bytes[xe - 1] == '"'.ord.to_u8
-              Arrow::Predicate.parse_partition_value(String.new(bytes[xs + 1, xe - xs - 2]), dt).as?(Int32).try(&.to_i64)
-            end
-          end
-          return false unless lo && hi
-          iv = to_i64?(val) || (val.is_a?(String) ? Arrow::Predicate.parse_partition_value(val, dt).as?(Int32).try(&.to_i64) : nil)
-          return false unless iv
-          prune_range?(lo, hi, iv, op)
+          lo : PredicateValue = parse_date32_token(bytes, ptr, ms, me, dt)
+          hi : PredicateValue = parse_date32_token(bytes, ptr, xs, xe, dt)
+          return false if lo.nil? || hi.nil?
+          target = val.is_a?(String) ? (Arrow::Predicate.parse_partition_value(val, dt) || return false) : val
+          Arrow::Stats::Pruner.can_prune_bounds?(op, target, lo, hi)
         else
           false
         end
-      rescue JSON::ParseException
-        false
       end
 
-      @[AlwaysInline]
-      private def compare_slices(a : Bytes, b : Bytes) : Int32
-        min_len = a.size < b.size ? a.size : b.size
-        if min_len > 0
-          c = Arrow::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64)
-          return c if c != 0
+      private def parse_date32_token(
+        bytes : Bytes,
+        ptr : Pointer(UInt8),
+        s : Int32,
+        e : Int32,
+        dt : Arrow::DataType,
+      ) : PredicateValue
+        if res = Arrow::Dataset::FastJson.read_i64(ptr, s, e)
+          return res[0] if res[1] == e
         end
-        a.size <=> b.size
-      end
-
-      private def parse_i64_slice(bytes : Bytes, s : Int32, e : Int32) : Int64?
-        return nil if s >= e
-        ptr = bytes.to_unsafe
-        i = s
-        neg = false
-        if ptr[i] == '-'.ord.to_u8
-          neg = true
-          i += 1
-          return nil if i >= e
-        end
-        acc = 0_u64
-        while i < e
-          b = ptr[i]
-          return nil if b < '0'.ord.to_u8 || b > '9'.ord.to_u8
-          d = (b - '0'.ord.to_u8).to_u64
-          return nil if acc > 922337203685477580_u64
-          acc = acc * 10_u64 + d
-          i += 1
-        end
-        if neg
-          return Int64::MIN if acc == 9223372036854775808_u64
-          return nil if acc > 9223372036854775807_u64
-          -(acc.to_i64)
-        else
-          return nil if acc > 9223372036854775807_u64
-          acc.to_i64
-        end
-      end
-
-      private def parse_f64_slice(bytes : Bytes, s : Int32, e : Int32) : Float64?
-        return nil if s >= e
-        if iv = parse_i64_slice(bytes, s, e)
-          return iv.to_f64
-        end
-        String.new(bytes[s, e - s]).to_f64?
-      end
-
-      private def parse_bool_slice(bytes : Bytes, s : Int32, e : Int32) : Bool?
-        len = e - s
-        if len == 4 && bytes[s] == 't'.ord.to_u8 && bytes[s + 1] == 'r'.ord.to_u8 &&
-           bytes[s + 2] == 'u'.ord.to_u8 && bytes[s + 3] == 'e'.ord.to_u8
-          true
-        elsif len == 5 && bytes[s] == 'f'.ord.to_u8 && bytes[s + 1] == 'a'.ord.to_u8 &&
-              bytes[s + 2] == 'l'.ord.to_u8 && bytes[s + 3] == 's'.ord.to_u8 && bytes[s + 4] == 'e'.ord.to_u8
-          false
-        else
-          nil
-        end
-      end
-
-      # Finds the `{...}` byte range of a top-level object key (e.g. "minValues" or "maxValues").
-      private def find_json_object_section(bytes : Bytes, key : Bytes) : {Int32, Int32}?
-        ptr = bytes.to_unsafe
-        len = bytes.size
-        i = skip_ws(ptr, 0, len)
-        return nil unless i < len && ptr[i] == '{'.ord.to_u8
-        i += 1
-
-        while i < len
-          i = skip_ws(ptr, i, len)
-          return nil if i >= len || ptr[i] == '}'.ord.to_u8
-          i += 1 if ptr[i] == ','.ord.to_u8
-          i = skip_ws(ptr, i, len)
-          return nil unless i < len && ptr[i] == '"'.ord.to_u8
-
-          ks = i + 1
-          ke = skip_json_string_end(ptr, i, len)
-          return nil if ke < 0
-          klen = ke - ks
-
-          i = skip_ws(ptr, ke + 1, len)
-          return nil unless i < len && ptr[i] == ':'.ord.to_u8
-          i = skip_ws(ptr, i + 1, len)
-          return nil if i >= len
-
-          vs = i
-          ve = skip_json_value_end(ptr, vs, len)
-          return nil if ve < 0
-
-          if klen == key.size && Arrow::AlignedLibC.memcmp((ptr + ks).as(Void*), key.to_unsafe.as(Void*), klen.to_u64) == 0
-            return {vs, ve} if ptr[vs] == '{'.ord.to_u8
-            return nil
+        if bytes[s] == '"'.ord.to_u8 && bytes[e - 1] == '"'.ord.to_u8
+          if sres = Arrow::Dataset::FastJson.read_string(ptr, s, e)
+            return Arrow::Predicate.parse_partition_value(sres[0], dt) if sres[1] == e
           end
-
-          i = ve
         end
         nil
-      end
-
-      # Finds the raw value token `{start, end}` for `key` inside a JSON object slice `[obj_s, obj_e)`.
-      private def find_json_field_value(bytes : Bytes, obj_s : Int32, obj_e : Int32, key : Bytes) : {Int32, Int32}?
-        ptr = bytes.to_unsafe
-        i = obj_s + 1
-        while i < obj_e
-          i = skip_ws(ptr, i, obj_e)
-          return nil if i >= obj_e || ptr[i] == '}'.ord.to_u8
-          i += 1 if ptr[i] == ','.ord.to_u8
-          i = skip_ws(ptr, i, obj_e)
-          return nil unless i < obj_e && ptr[i] == '"'.ord.to_u8
-
-          ks = i + 1
-          ke = skip_json_string_end(ptr, i, obj_e)
-          return nil if ke < 0
-          klen = ke - ks
-
-          i = skip_ws(ptr, ke + 1, obj_e)
-          return nil unless i < obj_e && ptr[i] == ':'.ord.to_u8
-          i = skip_ws(ptr, i + 1, obj_e)
-          return nil if i >= obj_e
-
-          vs = i
-          ve = skip_json_value_end(ptr, vs, obj_e)
-          return nil if ve < 0
-
-          if klen == key.size && Arrow::AlignedLibC.memcmp((ptr + ks).as(Void*), key.to_unsafe.as(Void*), klen.to_u64) == 0
-            return {vs, ve}
-          end
-
-          i = ve
-        end
-        nil
-      end
-
-      @[AlwaysInline]
-      private def skip_ws(ptr : Pointer(UInt8), i : Int32, limit : Int32) : Int32
-        while i < limit
-          b = ptr[i]
-          break unless b == ' '.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
-          i += 1
-        end
-        i
-      end
-
-      # Given `ptr[quote_pos] == '"'`, returns index of closing `'"'` or -1.
-      @[AlwaysInline]
-      private def skip_json_string_end(ptr : Pointer(UInt8), quote_pos : Int32, limit : Int32) : Int32
-        i = quote_pos + 1
-        while i < limit
-          b = ptr[i]
-          if b == '"'.ord.to_u8
-            return i
-          elsif b == '\\'.ord.to_u8
-            i += 2
-          else
-            i += 1
-          end
-        end
-        -1
-      end
-
-      private def skip_json_value_end(ptr : Pointer(UInt8), start : Int32, limit : Int32) : Int32
-        return -1 if start >= limit
-        b = ptr[start]
-        if b == '"'.ord.to_u8
-          ke = skip_json_string_end(ptr, start, limit)
-          return ke < 0 ? -1 : ke + 1
-        elsif b == '{'.ord.to_u8 || b == '['.ord.to_u8
-          depth = 1
-          i = start + 1
-          while i < limit && depth > 0
-            c = ptr[i]
-            if c == '"'.ord.to_u8
-              ke = skip_json_string_end(ptr, i, limit)
-              return -1 if ke < 0
-              i = ke + 1
-            elsif c == '{'.ord.to_u8 || c == '['.ord.to_u8
-              depth += 1
-              i += 1
-            elsif c == '}'.ord.to_u8 || c == ']'.ord.to_u8
-              depth -= 1
-              i += 1
-            else
-              i += 1
-            end
-          end
-          depth == 0 ? i : -1
-        else
-          i = start
-          while i < limit
-            c = ptr[i]
-            break if c == ','.ord.to_u8 || c == '}'.ord.to_u8 || c == ']'.ord.to_u8 ||
-                     c == ' '.ord.to_u8 || c == '\t'.ord.to_u8 || c == '\n'.ord.to_u8 || c == '\r'.ord.to_u8
-            i += 1
-          end
-          i
-        end
-      end
-
-      private def to_i64?(val : PredicateValue) : Int64?
-        case val
-        when Int8   then val.to_i64
-        when Int16  then val.to_i64
-        when Int32  then val.to_i64
-        when Int64  then val
-        when UInt8  then val.to_i64
-        when UInt16 then val.to_i64
-        when UInt32 then val.to_i64
-        when UInt64 then val <= Int64::MAX.to_u64 ? val.to_i64 : nil
-        else             nil
-        end
-      end
-
-      private def to_u64?(val : PredicateValue) : UInt64?
-        case val
-        when UInt8  then val.to_u64
-        when UInt16 then val.to_u64
-        when UInt32 then val.to_u64
-        when UInt64 then val
-        when Int8   then val >= 0 ? val.to_u64 : nil
-        when Int16  then val >= 0 ? val.to_u64 : nil
-        when Int32  then val >= 0 ? val.to_u64 : nil
-        when Int64  then val >= 0 ? val.to_u64 : nil
-        else             nil
-        end
-      end
-
-      private def to_f64?(val : PredicateValue) : Float64?
-        case val
-        when Float32 then val.to_f64
-        when Float64 then val
-        when Int8    then val.to_f64
-        when Int16   then val.to_f64
-        when Int32   then val.to_f64
-        when Int64   then val.to_f64
-        when UInt8   then val.to_f64
-        when UInt16  then val.to_f64
-        when UInt32  then val.to_f64
-        when UInt64  then val.to_f64
-        else              nil
-        end
-      end
-
-      private def prune_range?(lo, hi, val, op : PredicateOp) : Bool
-        case op
-        when .eq?  then val < lo || val > hi
-        when .neq? then lo == val && hi == val
-        when .lt?  then lo >= val
-        when .lte? then lo > val
-        when .gt?  then hi <= val
-        when .gte? then hi < val
-        else            false
-        end
       end
     end
   end
