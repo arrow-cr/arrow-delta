@@ -1,6 +1,5 @@
 name: arrow-delta
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -32,6 +31,10 @@ dependencies:
   object-store:
     github: object-store-cr/object-store
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-delta
+repository: https://github.com/arrow-cr/arrow-delta
+documentation: https://arrow-cr.github.io/arrow-delta
 
 crystal: '>= 1.22.0'
 license: MIT
