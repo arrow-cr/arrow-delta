@@ -77,6 +77,13 @@ module Arrow
     # Planned multi-file Delta Lake scan implementing `Arrow::Dataset::ScanPlan`.
     # Wraps `Arrow::Dataset::ParquetScanPlan` with Delta snapshot metadata and
     # surviving `AddAction` descriptors.
+    #
+    # ```
+    # plan = table.plan_scan(columns: ["id"], predicates: [Arrow::Predicate.gt("id", 10_i64)])
+    # puts plan.describe
+    # batches = plan.read_batches(pool: pool)
+    # batches.each(&.release)
+    # ```
     class ScanPlan
       include Arrow::Dataset::ScanPlan
 
@@ -533,6 +540,7 @@ module Arrow
         )
       end
 
+      # Writes `batches` to a new Parquet file and commits the next Delta log version.
       def append(
         log : DeltaLog,
         schema : Arrow::Schema,
@@ -581,6 +589,7 @@ module Arrow
         end
       end
 
+      # Atomically replaces all active data files in `log` with `batches`.
       def overwrite(
         log : DeltaLog,
         schema : Arrow::Schema,
@@ -648,8 +657,17 @@ module Arrow
 
     # High-level Arrow-native Delta Lake table handle implementing
     # `Arrow::Dataset::WritableTable` and `Arrow::Dataset::VersionedTable`,
-    # supporting ACID reads/writes, time-travel, projection & predicate pruning,
-    # checkpoints, vacuum, and incremental `Arrow::BatchStream` scans.
+    # supporting ACID reads/writes, time-travel (`at_snapshot`, `at_version`,
+    # `as_of`, `snapshot_history`, `refresh`), projection & `Arrow::Predicate`
+    # pruning, checkpoints, vacuum, and incremental `Arrow::BatchStream` scans.
+    #
+    # ```
+    # table = Arrow::Delta::DeltaTable.create(store, "lake/orders", schema)
+    # v1 = table.append([batch], pool: pool, partition_values: {"region" => "us-east"} of String => String?)
+    # batches = table.read_batches(columns: ["id"], predicates: [Arrow::Predicate.gte("id", 1_i64)], pool: pool)
+    # batches.each(&.release)
+    # historical = table.at_snapshot(v1)
+    # ```
     class DeltaTable
       include Arrow::Dataset::WritableTable
       include Arrow::Dataset::VersionedTable
@@ -751,6 +769,8 @@ module Arrow
         DeltaTable.new(@log, version: target_version, cache: @cache, pool: pool)
       end
 
+      # Returns a new time-travel `DeltaTable` pinned to `snapshot_id`
+      # (`Arrow::Dataset::VersionedTable#at_snapshot`).
       def at_snapshot(
         snapshot_id : Int64,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -780,6 +800,7 @@ module Arrow
         at_version(target, pool: pool)
       end
 
+      # Returns chronological commit history descriptors (`Arrow::Dataset::SnapshotInfo`).
       def snapshot_history : Array(Arrow::Dataset::SnapshotInfo)
         @log.snapshot_history
       end
@@ -821,6 +842,7 @@ module Arrow
         )
       end
 
+      # Opens a streaming `Arrow::BatchStream` over this Delta table snapshot.
       def scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -849,6 +871,8 @@ module Arrow
         )
       end
 
+      # Materializes all matching `Arrow::RecordBatch`es from this Delta table.
+      # Caller owns and must call `#release` on each returned batch.
       def read_batches(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -932,6 +956,9 @@ module Arrow
         )
       end
 
+      # Writes `batches` to a new Parquet file, commits the next Delta log
+      # version, refreshes this handle, and returns the committed version ID (`Int64`).
+      # Conforms to `Arrow::Dataset::WritableTable#append`.
       def append(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -977,6 +1004,8 @@ module Arrow
         ver
       end
 
+      # Atomically replaces all active data files in this table with `batches`
+      # and returns the new Delta version ID (`Int64`).
       def overwrite(
         batches : Array(Arrow::RecordBatch),
         schema : Arrow::Schema? = nil,

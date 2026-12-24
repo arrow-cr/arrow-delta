@@ -5,9 +5,15 @@ require "./schema_codec"
 
 module Arrow
   module Delta
+    # Canonical Delta Lake partition value map (`Hash(String, String?)`) preserving
+    # SQL `NULL` partition values as `nil` (distinct from the literal string `"null"`).
     alias PartitionValues = Hash(String, String?)
+
+    # Convenience union accepted by Delta write APIs (`DeltaLog`, `DeltaTable`,
+    # `AddAction`) before normalizing to `PartitionValues`.
     alias PartitionValuesInput = Hash(String, String?) | Hash(String, String) | Hash(String, Nil)
 
+    # Normalizes any `PartitionValuesInput` into a `PartitionValues` (`Hash(String, String?)`).
     def self.normalize_partition_values(
       pv : PartitionValuesInput,
       dup : Bool = false,

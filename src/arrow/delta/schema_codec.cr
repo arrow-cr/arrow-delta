@@ -4,6 +4,12 @@ module Arrow
   module Delta
     # Encodes and decodes `Arrow::Schema` to/from Delta Lake's Spark StructType
     # JSON format (`metaData.schemaString`).
+    #
+    # ```
+    # schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
+    # json = Arrow::Delta::DeltaSchemaCodec.to_delta_json(schema)
+    # decoded = Arrow::Delta::DeltaSchemaCodec.from_delta_json(json)
+    # ```
     module DeltaSchemaCodec
       extend self
 

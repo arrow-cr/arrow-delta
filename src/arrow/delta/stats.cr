@@ -306,9 +306,15 @@ module Arrow
       end
     end
 
-    # Evaluates `FilePredicate`s against Delta Lake `AddAction` partition values
-    # and JSON `stats` (`minValues`/`maxValues`/`nullCount`) to prune entire
-    # Parquet files before opening any file footers.
+    # Evaluates `Arrow::Predicate` (`FilePredicate`) trees against Delta Lake
+    # `AddAction` partition values and JSON `stats` (`minValues`/`maxValues`/`nullCount`)
+    # to prune entire Parquet files before opening any file footers.
+    #
+    # ```
+    # preds = [Arrow::Predicate.gte("id", 100_i64)]
+    # stats = add_action.stats.try { |s| Arrow::Delta::DeltaFileStats.parse(s) }
+    # skipped = Arrow::Delta::DeltaFilePruner.can_prune?(add_action, schema, preds, stats)
+    # ```
     module DeltaFilePruner
       extend self
 

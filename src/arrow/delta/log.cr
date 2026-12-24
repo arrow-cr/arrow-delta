@@ -30,6 +30,12 @@ module Arrow
     # Delta Lake transaction log reader and ACID writer backed by any `::ObjectStore`.
     # Manages `_delta_log/00000000000000000000.json`, Parquet checkpoints,
     # `_last_checkpoint`, optimistic concurrency control, and vacuum.
+    #
+    # ```
+    # log = Arrow::Delta::DeltaLog.new(store, "lake/events")
+    # log.create(schema)
+    # snap = log.snapshot
+    # ```
     class DeltaLog
       CHECKPOINT_SCHEMA = Arrow::Schema.new([
         Arrow::Field.new("action_type", Arrow::DataType.utf8_view, nullable: false),
