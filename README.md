@@ -22,7 +22,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-delta:
     github: arrow-cr/arrow-delta
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Native prerequisites:** `libzstd-dev` and `pkg-config` (via `arrow-parquet`).

@@ -12,25 +12,25 @@ description: |
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
-    branch: main
+    version: ~> 1.0.0
   arrow-select:
     github: arrow-cr/arrow-select
-    branch: main
+    version: ~> 1.0.0
   arrow-predicate:
     github: arrow-cr/arrow-predicate
-    branch: main
+    version: ~> 1.0.0
   arrow-stats:
     github: arrow-cr/arrow-stats
-    branch: main
+    version: ~> 1.0.0
   arrow-parquet:
     github: arrow-cr/arrow-parquet
-    branch: main
+    version: ~> 1.0.0
   arrow-dataset:
     github: arrow-cr/arrow-dataset
-    branch: main
+    version: ~> 1.0.0
   object-store:
     github: object-store-cr/object-store
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-delta
 repository: https://github.com/arrow-cr/arrow-delta
