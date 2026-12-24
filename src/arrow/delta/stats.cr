@@ -9,16 +9,38 @@ module Arrow
     # prunes both Delta files (via partition values & JSON stats) and Parquet
     # row groups (via min/max statistics & Split-Block Bloom Filters).
     alias FilePredicate = Arrow::Predicate
+
+    # Canonical comparison operator enum (`Arrow::PredicateOp`) used by `FilePredicate`.
     alias PredicateOp = Arrow::PredicateOp
+
+    # Canonical scalar literal union (`Arrow::PredicateValue`) used in `FilePredicate`
+    # comparisons and `DeltaFileStats` bounds.
     alias PredicateValue = Arrow::PredicateValue
 
-    # Parsed per-file statistics from a Delta `add.stats` JSON payload.
+    # Parsed per-file statistics from a Delta `add.stats` JSON payload
+    # (`numRecords`, `minValues`, `maxValues`, and `nullCount`).
+    #
+    # ```
+    # stats = Arrow::Delta::DeltaFileStats.from_batches(schema, [batch])
+    # json = stats.to_json
+    # parsed = Arrow::Delta::DeltaFileStats.parse(json)
+    # parsed.try(&.num_records) # => total rows in batch
+    # ```
     struct DeltaFileStats
+      # Total number of rows in the data file, if recorded in `numRecords`.
       getter num_records : Int64?
+
+      # Per-column minimum values keyed by column name (`minValues`).
       getter min_values : Hash(String, JSON::Any)
+
+      # Per-column maximum values keyed by column name (`maxValues`).
       getter max_values : Hash(String, JSON::Any)
+
+      # Per-column null value counts keyed by column name (`nullCount`).
       getter null_count : Hash(String, Int64)
 
+      # Creates a new `DeltaFileStats` container from explicit column bounds,
+      # record count, and null counts.
       def initialize(
         @min_values : Hash(String, JSON::Any) = {} of String => JSON::Any,
         @max_values : Hash(String, JSON::Any) = {} of String => JSON::Any,
@@ -27,6 +49,15 @@ module Arrow
       )
       end
 
+      # Parses a Delta `add.stats` JSON string into a `DeltaFileStats` instance.
+      # Returns `nil` if the payload is malformed JSON or contains no recognized
+      # statistics fields.
+      #
+      # ```
+      # raw = %({"numRecords":10,"minValues":{"id":1},"maxValues":{"id":10},"nullCount":{"id":0}})
+      # stats = Arrow::Delta::DeltaFileStats.parse(raw)
+      # stats.try(&.num_records) # => 10_i64
+      # ```
       def self.parse(raw : String) : DeltaFileStats?
         parser = JSON::PullParser.new(raw)
         return nil unless parser.kind.begin_object?
@@ -109,6 +140,11 @@ module Arrow
         end
       end
 
+      # Serializes these file statistics into a Delta `add.stats` JSON string.
+      #
+      # ```
+      # json = stats.to_json
+      # ```
       def to_json : String
         JSON.build do |json|
           json.object do
@@ -228,6 +264,11 @@ module Arrow
       # `maxValues`, `nullCount`) directly from `batches` by delegating to
       # `Arrow::Stats::Collector.collect` (zero `MemoryPool` allocations and
       # zero per-row heap allocations).
+      #
+      # ```
+      # stats = Arrow::Delta::DeltaFileStats.from_batches(schema, [batch])
+      # stats.to_json
+      # ```
       def self.from_batches(schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : DeltaFileStats
         from_table_stats(schema, Arrow::Stats::Collector.collect(schema, batches))
       end
@@ -318,6 +359,16 @@ module Arrow
     module DeltaFilePruner
       extend self
 
+      # Returns `true` if `add` is guaranteed to contain no rows matching all
+      # `predicates` given `schema`, `add.partition_values`, and optional parsed
+      # `stats`. Pass `pred_columns` and `normalized: true` when reusing
+      # pre-normalized predicates across many files.
+      #
+      # ```
+      # preds = [Arrow::Predicate.gt("id", 500_i64)]
+      # stats = add.stats.try { |raw| Arrow::Delta::DeltaFileStats.parse(raw) }
+      # Arrow::Delta::DeltaFilePruner.can_prune?(add, schema, preds, stats)
+      # ```
       def can_prune?(
         add : AddAction,
         schema : Arrow::Schema,

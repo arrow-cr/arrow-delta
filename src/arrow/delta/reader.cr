@@ -12,19 +12,35 @@ require "./log"
 
 module Arrow
   module Delta
-    # Backwards-compatible aliases to shared `Arrow::Dataset` and `Arrow::Stats`
-    # Parquet scanning, caching, scratch-pooling, and metrics primitives.
+    # Cached immutable Parquet file footer metadata alias (`Arrow::Dataset::CachedParquetMeta`).
     alias CachedParquetMeta = Arrow::Dataset::CachedParquetMeta
+
+    # :nodoc:
     alias ScanScratch = Arrow::Dataset::ScanScratch
+
+    # :nodoc:
     alias ParquetScratchPool = Arrow::Dataset::ParquetScratchPool
+
+    # :nodoc:
     alias FastParquetIO = Arrow::Dataset::FastParquetIO
+
+    # Shared scan observability counters (`Arrow::Stats::ReadMetrics`) tracking
+    # total/pruned files, row groups, Bloom filter hits, and decoded rows.
     alias ReadMetrics = Arrow::Stats::ReadMetrics
+
     {% if flag?(:execution_context) %}
+      # :nodoc:
       alias ParallelScanContext = Arrow::Dataset::ParallelScanContext
     {% end %}
 
     # Thread-safe cache of immutable Parquet metadata, Split-Block Bloom filters,
-    # and parsed Delta JSON file stats.
+    # and parsed Delta JSON file stats shared across scans and time-travel handles.
+    #
+    # ```
+    # cache = Arrow::Delta::DeltaTableCache.new
+    # table = Arrow::Delta::DeltaTable.new(log, cache: cache)
+    # table.cache.clear
+    # ```
     class DeltaTableCache
       private struct StatsEntry
         getter stats : DeltaFileStats?
@@ -33,29 +49,40 @@ module Arrow
         end
       end
 
+      # Underlying Parquet footer metadata cache (`Arrow::Dataset::ParquetMetaCache`).
       getter meta_cache : Arrow::Dataset::ParquetMetaCache
+
+      # Underlying Parquet Split-Block Bloom filter cache (`Arrow::Parquet::BloomFilterCache`).
       getter bloom_cache : Arrow::Parquet::BloomFilterCache
       @stats_lock = Sync::RWLock.new
       @stats_entries = Hash(String, StatsEntry).new
 
+      # Creates a `DeltaTableCache` wrapping `meta_cache`, `bloom_cache`, and an
+      # internal thread-safe parsed `DeltaFileStats` cache.
       def initialize(
         @meta_cache : Arrow::Dataset::ParquetMetaCache = Arrow::Dataset::ParquetMetaCache.new,
         @bloom_cache : Arrow::Parquet::BloomFilterCache = Arrow::Parquet::BloomFilterCache.new,
       )
       end
 
+      # Returns cached Parquet footer metadata for `(path, size)`, or `nil` on a cache miss.
       def get_meta(path : String, size : Int64) : CachedParquetMeta?
         @meta_cache.get(path, size)
       end
 
+      # Inserts and returns `entry` in `#meta_cache` keyed by `(path, size)`.
       def put_meta(path : String, size : Int64, entry : CachedParquetMeta) : CachedParquetMeta
         @meta_cache.put(path, size, entry)
       end
 
+      # Returns cached Parquet footer metadata for `(path, size)`, invoking the
+      # block to load and cache it on a miss.
       def fetch_meta(path : String, size : Int64, & : -> CachedParquetMeta) : CachedParquetMeta
         @meta_cache.fetch(path, size) { yield }
       end
 
+      # Returns cached parsed `DeltaFileStats` for `add`, parsing and caching
+      # `add.stats` on first access. Returns `nil` if `add.stats` is absent or invalid.
       def fetch_stats(add : AddAction) : DeltaFileStats?
         raw = add.stats
         return nil unless raw
@@ -67,6 +94,7 @@ module Arrow
         parsed
       end
 
+      # Clears all cached Parquet metadata, Bloom filters, and parsed Delta file stats.
       def clear : Nil
         @meta_cache.clear
         @bloom_cache.clear
@@ -87,12 +115,22 @@ module Arrow
     class ScanPlan
       include Arrow::Dataset::ScanPlan
 
+      # Underlying multi-file `Arrow::Dataset::ParquetScanPlan` over surviving data files.
       getter parquet_plan : Arrow::Dataset::ParquetScanPlan
+
+      # `AddAction` descriptors that survived partition and Delta JSON stats pruning.
       getter active_files : Array(AddAction)
+
+      # Number of active snapshot files pruned before opening Parquet footers.
       getter pruned_files : Int32
+
+      # Delta transaction log version captured by this scan plan.
       getter snapshot_version : Int64
+
+      # Optional `ReadMetrics` collector attached to this scan plan.
       getter metrics : ReadMetrics?
 
+      # Creates a `ScanPlan` wrapping `parquet_plan` with Delta snapshot metadata.
       def initialize(
         @parquet_plan : Arrow::Dataset::ParquetScanPlan,
         @active_files : Array(AddAction),
@@ -102,30 +140,37 @@ module Arrow
       )
       end
 
+      # Output `Arrow::Schema` produced by this plan (projected if `#projection` is set).
       def schema : Arrow::Schema
         @parquet_plan.schema
       end
 
+      # Full unprojected table `Arrow::Schema` at `#snapshot_version`.
       def full_schema : Arrow::Schema
         @parquet_plan.full_schema
       end
 
+      # Number of surviving Parquet files scheduled to be read.
       def file_count : Int32
         @parquet_plan.file_count
       end
 
+      # Optional zero-based column index projection applied to `#full_schema`.
       def projection : Array(Int32)?
         @parquet_plan.projection
       end
 
+      # Normalized `FilePredicate` filters pushed down to file, row-group, and batch evaluation.
       def predicates : Array(FilePredicate)
         @parquet_plan.predicates
       end
 
+      # Optional maximum number of rows to emit across the scan.
       def limit : Int64?
         @parquet_plan.limit
       end
 
+      # Opens an `Arrow::BatchStream` executing this planned scan.
       def open_stream(
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
@@ -142,10 +187,12 @@ module Arrow
         )
       end
 
+      # Writes a human-readable EXPLAIN-style description of this scan plan to `io`.
       def describe(io : IO) : Nil
         @parquet_plan.describe(io)
       end
 
+      # Returns a human-readable EXPLAIN-style description of this scan plan.
       def describe : String
         @parquet_plan.describe
       end
@@ -157,13 +204,35 @@ module Arrow
     # mode (`bounded: false`, optionally capped by `max_polls` or `limit`).
     # Delegates Parquet row-group decoding, pruning, and partition synthesis to
     # `Arrow::Dataset::DirectParquetStream` / `Arrow::Dataset::ParquetScanHelpers`.
+    #
+    # ```
+    # stream = table.stream_changes(starting_version: 1_i64, bounded: true, pool: pool)
+    # begin
+    #   while batch = stream.next_batch
+    #     # process incremental rows
+    #     batch.release
+    #   end
+    # ensure
+    #   stream.close
+    # end
+    # ```
     class IncrementalDeltaBatchStream
       include Arrow::BatchStream
 
+      # Output `Arrow::Schema` emitted by this stream (projected if `projection` is set).
       getter schema : Arrow::Schema
+
+      # First Delta log version polled by this incremental stream.
       getter starting_version : Int64
+
+      # Sleep interval between polls when tailing in unbounded mode (`bounded: false`).
       getter poll_interval : Time::Span
+
+      # Returns `true` if the stream closes immediately once all currently committed
+      # versions have been consumed.
       getter? bounded : Bool
+
+      # Optional maximum number of poll iterations before closing in unbounded mode.
       getter max_polls : Int32?
 
       @log : DeltaLog
@@ -184,6 +253,8 @@ module Arrow
       @pending_files : Deque(AddAction) = Deque(AddAction).new
       @cur_stream : Arrow::Dataset::DirectParquetStream? = nil
 
+      # Creates a new `IncrementalDeltaBatchStream` reading committed `AddAction`
+      # files from `log` starting at `starting_version`.
       def initialize(
         @log : DeltaLog,
         @full_schema : Arrow::Schema,
@@ -209,6 +280,10 @@ module Arrow
         @last_version = @starting_version - 1_i64
       end
 
+      # Returns the next matching `Arrow::RecordBatch` from newly committed Delta
+      # files, or `nil` when bounded catch-up completes, `limit`/`max_polls` is
+      # reached, or the stream is cancelled/closed. Caller owns and must `#release`
+      # each returned batch.
       def next_batch : Arrow::RecordBatch?
         return nil if @closed
 
@@ -280,6 +355,7 @@ module Arrow
         end
       end
 
+      # Closes the stream and releases any active underlying Parquet reader state.
       def close : Nil
         return if @closed
         @closed = true
@@ -291,10 +367,24 @@ module Arrow
       end
     end
 
-    # Arrow-native Delta Lake reader facade.
+    # Arrow-native Delta Lake reader facade for planning, streaming, and
+    # materializing snapshots or incremental changes directly from a `DeltaLog`.
+    #
+    # ```
+    # log = Arrow::Delta::DeltaLog.new(store, "lake/orders")
+    # batches = Arrow::Delta::Reader.read_all(
+    #   log,
+    #   columns: ["id", "amount"],
+    #   predicates: [Arrow::Predicate.gt("amount", 100.0)],
+    #   pool: pool,
+    # )
+    # batches.each(&.release)
+    # ```
     module Reader
       extend self
 
+      # Converts a Delta `AddAction` into an `Arrow::Dataset::ParquetFileTask`
+      # resolved against `log.table_path`.
       def build_file_task(log : DeltaLog, add : AddAction) : Arrow::Dataset::ParquetFileTask
         Arrow::Dataset::ParquetFileTask.new(
           path: log.data_file_path(add.path),
@@ -303,6 +393,9 @@ module Arrow
         )
       end
 
+      # Returns `true` if `add` can be pruned against `predicates` using its
+      # partition values first and then cached parsed `DeltaFileStats` (or the
+      # zero-allocation raw JSON byte scanner when `cache` is `nil`).
       def prune_action?(
         add : AddAction,
         schema : Arrow::Schema,
@@ -329,6 +422,9 @@ module Arrow
         end
       end
 
+      # Filters `snapshot.active_files` against `predicates`, recording file
+      # totals and pruned counts in `metrics` when provided. Returns
+      # `{surviving_files, pruned_count}`.
       def prune_files(
         snapshot : DeltaSnapshot,
         predicates : Array(FilePredicate),
@@ -509,10 +605,19 @@ module Arrow
       end
     end
 
-    # Arrow-native Delta Lake writer facade.
+    # Arrow-native Delta Lake writer facade delegating ACID create, append,
+    # stream-append, overwrite, and tombstone delete operations to a `DeltaLog`.
+    #
+    # ```
+    # log = Arrow::Delta::DeltaLog.new(store, "lake/events")
+    # Arrow::Delta::Writer.create(log, schema)
+    # v1 = Arrow::Delta::Writer.append(log, schema, [batch], pool: pool)
+    # ```
     module Writer
       extend self
 
+      # Creates a new Delta table at version 0 in `log` with `schema` and optional
+      # initial `batches`, table metadata, and partition columns. Returns `0_i64`.
       def create(
         log : DeltaLog,
         schema : Arrow::Schema,
@@ -564,6 +669,9 @@ module Arrow
 
       # Drains an `Arrow::BatchStream` (releasing all consumed batches cleanly)
       # and commits it as an append version in `log`.
+      # Drains an `Arrow::BatchStream` (releasing all consumed batches cleanly),
+      # commits it as a new append version, refreshes this handle, and returns the
+      # committed version ID (`Int64`).
       def append_stream(
         log : DeltaLog,
         stream : Arrow::BatchStream,
@@ -638,6 +746,8 @@ module Arrow
         end
       end
 
+      # Atomically commits `RemoveAction` tombstones for all `relative_paths`
+      # in `log`, returning the new Delta log version.
       def delete(
         log : DeltaLog,
         relative_paths : Array(String),
@@ -646,6 +756,8 @@ module Arrow
         log.remove_files(relative_paths, max_retries: max_retries)
       end
 
+      # Atomically commits a `RemoveAction` tombstone for `relative_path` in `log`,
+      # returning the new Delta log version.
       def delete(
         log : DeltaLog,
         relative_path : String,
@@ -672,12 +784,23 @@ module Arrow
       include Arrow::Dataset::WritableTable
       include Arrow::Dataset::VersionedTable
 
+      # Underlying `DeltaLog` managing commits, checkpoints, and object storage.
       getter log : DeltaLog
+
+      # Pinned historical version for time-travel handles, or `nil` for a live table handle.
       getter version : Int64?
+
+      # Currently loaded `DeltaSnapshot`.
       getter snapshot : DeltaSnapshot
+
+      # Current `Arrow::Schema` of the table snapshot.
       getter schema : Arrow::Schema
+
+      # Shared `DeltaTableCache` for Parquet metadata, Bloom filters, and parsed file stats.
       getter cache : DeltaTableCache
 
+      # Opens a `DeltaTable` backed by an existing `DeltaLog`, optionally pinned
+      # to a historical `version` and sharing `cache`.
       def initialize(
         @log : DeltaLog,
         @version : Int64? = nil,
@@ -688,6 +811,7 @@ module Arrow
         @schema = @snapshot.schema
       end
 
+      # Opens a `DeltaTable` at `table_path` in `store`, optionally pinned to `version`.
       def self.new(
         store : ::ObjectStore,
         table_path : String,
@@ -697,6 +821,13 @@ module Arrow
         new(DeltaLog.new(store, table_path), version: version, pool: pool)
       end
 
+      # Opens an existing `DeltaTable` at `table_path` in `store`, optionally
+      # pinned to a historical `version`.
+      #
+      # ```
+      # table = Arrow::Delta::DeltaTable.open(store, "lake/orders")
+      # v0_table = Arrow::Delta::DeltaTable.open(store, "lake/orders", version: 0_i64)
+      # ```
       def self.open(
         store : ::ObjectStore,
         table_path : String,
@@ -706,6 +837,18 @@ module Arrow
         new(store, table_path, version: version, pool: pool)
       end
 
+      # Creates a new Delta table at version 0 in `store` under `table_path` and
+      # returns a live `DeltaTable` handle. Raises `CommitConflictError` if a
+      # table already exists at `table_path`.
+      #
+      # ```
+      # table = Arrow::Delta::DeltaTable.create(
+      #   store,
+      #   "lake/orders",
+      #   schema,
+      #   partition_columns: ["region"],
+      # )
+      # ```
       def self.create(
         store : ::ObjectStore,
         table_path : String,
@@ -736,18 +879,24 @@ module Arrow
         new(log, pool: pool)
       end
 
+      # Returns all active `AddAction` Parquet files in `#snapshot`.
       def active_files : Array(AddAction)
         @snapshot.active_files
       end
 
+      # Queries `#log` for the latest committed Delta version in storage.
       def latest_version : Int64
         @log.latest_version
       end
 
+      # Returns the version ID of the currently loaded `#snapshot`
+      # (`Arrow::Dataset::VersionedTable#current_snapshot_id`).
       def current_snapshot_id : Int64?
         @snapshot.version
       end
 
+      # Returns the pinned version ID for time-travel handles, or `nil` for live handles
+      # (`Arrow::Dataset::VersionedTable#pinned_snapshot_id`).
       def pinned_snapshot_id : Int64?
         @version
       end
@@ -899,6 +1048,8 @@ module Arrow
         ).collect_batches
       end
 
+      # Alias for `#read_batches`, materializing all matching `Arrow::RecordBatch`es
+      # from this Delta table. Caller owns and must call `#release` on each returned batch.
       def read_all(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -925,6 +1076,15 @@ module Arrow
         )
       end
 
+      # Opens an `IncrementalDeltaBatchStream` yielding batches from `AddAction`
+      # files committed at or after `starting_version`. Set `bounded: true` for
+      # one-shot catch-up reads, or `bounded: false` to tail new commits continuously.
+      #
+      # ```
+      # stream = table.stream_changes(starting_version: 1_i64, bounded: true, pool: pool)
+      # batches = stream.collect_batches
+      # batches.each(&.release)
+      # ```
       def stream_changes(
         starting_version : Int64 = 0_i64,
         poll_interval : Time::Span = 25.milliseconds,
@@ -982,6 +1142,9 @@ module Arrow
         ver
       end
 
+      # Drains an `Arrow::BatchStream` (releasing all consumed batches cleanly),
+      # commits it as a new append version, refreshes this handle, and returns the
+      # committed version ID (`Int64`).
       def append_stream(
         stream : Arrow::BatchStream,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -1029,6 +1192,13 @@ module Arrow
         ver
       end
 
+      # Atomically commits `RemoveAction` tombstones for `relative_paths`, refreshes
+      # this handle, and returns the new Delta version ID (`Int64`).
+      #
+      # ```
+      # paths = table.active_files.map(&.path)
+      # table.delete(paths)
+      # ```
       def delete(
         relative_paths : Array(String),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -1040,6 +1210,8 @@ module Arrow
         ver
       end
 
+      # Atomically commits a `RemoveAction` tombstone for `relative_path`, refreshes
+      # this handle, and returns the new Delta version ID (`Int64`).
       def delete(
         relative_path : String,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -1048,6 +1220,8 @@ module Arrow
         delete([relative_path], pool: pool, max_retries: max_retries)
       end
 
+      # Alias for `#delete(relative_path, ...)`, tombstoning a single Parquet file
+      # and returning the new Delta version ID (`Int64`).
       def remove(
         relative_path : String,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -1056,6 +1230,14 @@ module Arrow
         delete([relative_path], pool: pool, max_retries: max_retries)
       end
 
+      # Writes a Parquet checkpoint at `target_version` (defaulting to `#version`
+      # for pinned handles or the latest version for live handles) and updates
+      # `_delta_log/_last_checkpoint`.
+      #
+      # ```
+      # lc = table.checkpoint(pool: pool)
+      # lc.version # => checkpointed Delta version
+      # ```
       def checkpoint(
         target_version : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -1063,6 +1245,13 @@ module Arrow
         @log.checkpoint(target_version || @version, pool: pool)
       end
 
+      # Physically deletes unreferenced Parquet data files older than `retention`
+      # (default: 7 days). Pass `dry_run: true` to inspect eligible relative paths
+      # without deleting objects.
+      #
+      # ```
+      # deleted = table.vacuum(retention: 0.seconds, pool: pool)
+      # ```
       def vacuum(
         retention : Time::Span = 168.hours,
         dry_run : Bool = false,

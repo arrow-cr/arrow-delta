@@ -8,14 +8,34 @@ require "./stats"
 module Arrow
   module Delta
     # Materialized state of a Delta Lake table at a specific transaction log version.
+    #
+    # ```
+    # snap = log.snapshot
+    # snap.version
+    # snap.schema.field_names
+    # snap.active_files.size
+    # ```
     class DeltaSnapshot
+      # Transaction log version represented by this snapshot.
       getter version : Int64
+
+      # Resolved `Arrow::Schema` at `#version`.
       getter schema : Arrow::Schema
+
+      # All live `AddAction` Parquet data files active at `#version`.
       getter active_files : Array(AddAction)
+
+      # Latest `MetadataAction` in effect at `#version`, if present.
       getter metadata : MetadataAction?
+
+      # Latest `ProtocolAction` in effect at `#version`, if present.
       getter protocol : ProtocolAction?
+
+      # Latest `CommitInfo` action recorded at `#version`, if present.
       getter commit_info : CommitInfo?
 
+      # Creates a `DeltaSnapshot` for `version`, `schema`, and `active_files`
+      # along with optional `metadata`, `protocol`, and `commit_info`.
       def initialize(
         @version : Int64,
         @schema : Arrow::Schema,
@@ -37,34 +57,44 @@ module Arrow
     # snap = log.snapshot
     # ```
     class DeltaLog
+      # Arrow schema used for Parquet checkpoint files (`action_type` and `action_json`).
       CHECKPOINT_SCHEMA = Arrow::Schema.new([
         Arrow::Field.new("action_type", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("action_json", Arrow::DataType.utf8_view, nullable: false),
       ])
 
+      # Underlying object store backing the table and `_delta_log/`.
       getter store : ::ObjectStore
+
+      # Normalized root path of the Delta table within `#store`.
       getter table_path : String
 
+      # Creates a `DeltaLog` handle over `store` rooted at `table_path`.
       def initialize(@store : ::ObjectStore, table_path : String)
         @table_path = Arrow::Dataset::StorePaths.join(table_path)
       end
 
+      # Returns the object-store path of the `_delta_log` directory.
       def log_dir : String
         Arrow::Dataset::StorePaths.join(@table_path, "_delta_log")
       end
 
+      # Returns the 20-digit zero-padded JSON commit file path for `version`.
       def commit_path(version : Int64) : String
         Arrow::Dataset::StorePaths.join(log_dir, "#{version.to_s.rjust(20, '0')}.json")
       end
 
+      # Returns the 20-digit zero-padded Parquet checkpoint path for `version`.
       def checkpoint_path(version : Int64) : String
         Arrow::Dataset::StorePaths.join(log_dir, "#{version.to_s.rjust(20, '0')}.checkpoint.parquet")
       end
 
+      # Returns the path to `_delta_log/_last_checkpoint`.
       def last_checkpoint_path : String
         Arrow::Dataset::StorePaths.join(log_dir, "_last_checkpoint")
       end
 
+      # Resolves a data file `relative_path` against `#table_path`.
       def data_file_path(relative_path : String) : String
         Arrow::Dataset::StorePaths.resolve(@table_path, relative_path)
       end
@@ -119,6 +149,7 @@ module Arrow
         @store.exists?(commit_path(next_ver)) || @store.exists?(checkpoint_path(next_ver))
       end
 
+      # Returns `true` if at least one Delta commit or checkpoint exists at `#table_path`.
       def exists? : Bool
         latest_version >= 0_i64
       end
@@ -170,6 +201,11 @@ module Arrow
 
       # Writes a Parquet checkpoint at `version` (default: `latest_version`) and
       # updates `_delta_log/_last_checkpoint`.
+      #
+      # ```
+      # lc = log.checkpoint
+      # lc.version # => latest version
+      # ```
       def checkpoint(
         version : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -220,6 +256,10 @@ module Arrow
       # Atomically commits `actions` at `version` using optimistic concurrency
       # control (`ObjectStore#put_if_absent`), raising `CommitConflictError` if
       # `version` already exists.
+      #
+      # ```
+      # log.commit(1_i64, [add_action, Arrow::Delta::CommitInfo.new("WRITE")])
+      # ```
       def commit(version : Int64, actions : Array(DeltaAction)) : Int64
         commit_actions(version, actions)
         version
@@ -228,6 +268,11 @@ module Arrow
       # Reconstructs the table `DeltaSnapshot` at `version` (or latest if `nil`),
       # loading from the highest usable Parquet checkpoint `<= target` when
       # present and replaying subsequent JSON commits.
+      #
+      # ```
+      # latest = log.snapshot
+      # v0 = log.snapshot(0_i64)
+      # ```
       def snapshot(
         version : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -384,6 +429,10 @@ module Arrow
       # Creates a new Delta table at version 0 (`ProtocolAction` + `MetadataAction`,
       # optional initial `batches`, and `CommitInfo`). Raises `CommitConflictError`
       # if version 0 already exists.
+      #
+      # ```
+      # log.create(schema, name: "orders", partition_columns: ["region"])
+      # ```
       def create(
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch) = [] of Arrow::RecordBatch,
@@ -424,6 +473,10 @@ module Arrow
       # Writes `batches` to a new Parquet data file and atomically commits a new
       # Delta log version (including `protocol` and `metaData` on v0).
       # Does not consume ownership of caller-supplied `batches`.
+      #
+      # ```
+      # v1 = log.append(schema, [batch], pool: pool, max_retries: 3)
+      # ```
       def append(
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch),
@@ -463,6 +516,10 @@ module Arrow
       # single Delta commit (tombstoning prior active files and adding the new file).
       # If `schema` differs from the current table schema, writes an evolved
       # `MetadataAction` preserving the existing table ID and settings.
+      #
+      # ```
+      # v2 = log.overwrite(schema, [replacement_batch], pool: pool)
+      # ```
       def overwrite(
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch),
@@ -562,6 +619,8 @@ module Arrow
         end
       end
 
+      # Alias for `#remove_files`, atomically tombstoning `relative_paths` and
+      # returning the new Delta log version.
       def delete_files(relative_paths : Array(String), max_retries : Int32 = 0) : Int64
         remove_files(relative_paths, max_retries: max_retries)
       end
@@ -585,6 +644,11 @@ module Arrow
       # Active files in the latest snapshot and files under `_delta_log/` are never deleted.
       # When `dry_run` is `true`, returns the relative paths that would be deleted without
       # modifying the underlying `ObjectStore`.
+      #
+      # ```
+      # candidates = log.vacuum(retention: 0.seconds, dry_run: true)
+      # deleted = log.vacuum(retention: 0.seconds)
+      # ```
       def vacuum(
         retention : Time::Span = 168.hours,
         dry_run : Bool = false,

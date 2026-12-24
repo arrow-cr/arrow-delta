@@ -13,6 +13,7 @@ require "./arrow/delta/stats"
 require "./arrow/delta/log"
 require "./arrow/delta/reader"
 
+# Top-level namespace for Apache Arrow Crystal libraries.
 module Arrow
   # Pure-Crystal Arrow-native Delta Lake table format implementation over
   # `ObjectStore`, `Arrow::Parquet`, and `Arrow::Dataset`.
@@ -46,6 +47,7 @@ module Arrow
   # batches.each(&.release)
   # ```
   module Delta
+    # Semantic version string of the `arrow-delta` shard.
     VERSION = "0.1.0"
   end
 end

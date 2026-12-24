@@ -13,6 +13,18 @@ module Arrow
     module DeltaSchemaCodec
       extend self
 
+      # Encodes an `Arrow::Schema` into Delta Lake's Spark StructType JSON
+      # representation (`metaData.schemaString`), preserving field nullability,
+      # user metadata, and Arrow-specific type hints (e.g., unsigned integers,
+      # timestamp units/timezones, and durations).
+      #
+      # ```
+      # schema = Arrow::Schema.new([
+      #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      #   Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
+      # ])
+      # json = Arrow::Delta::DeltaSchemaCodec.to_delta_json(schema)
+      # ```
       def to_delta_json(schema : Arrow::Schema) : String
         JSON.build do |json|
           json.object do
@@ -41,6 +53,14 @@ module Arrow
         end
       end
 
+      # Decodes a Delta Lake Spark StructType JSON string (`metaData.schemaString`)
+      # back into an `Arrow::Schema`. Raises `Arrow::SchemaError` on malformed JSON
+      # or missing fields, and `Arrow::UnsupportedError` for unsupported types.
+      #
+      # ```
+      # schema = Arrow::Delta::DeltaSchemaCodec.from_delta_json(json)
+      # schema.field_names # => ["id", "name"]
+      # ```
       def from_delta_json(schema_string : String) : Arrow::Schema
         parsed = JSON.parse(schema_string)
         raw_fields = parsed["fields"]?.try(&.as_a?) || raise Arrow::SchemaError.new("Invalid Delta schemaString: missing 'fields'")
@@ -149,6 +169,7 @@ module Arrow
       end
     end
 
+    # Convenience alias for `DeltaSchemaCodec`.
     alias DeltaSchema = DeltaSchemaCodec
   end
 end

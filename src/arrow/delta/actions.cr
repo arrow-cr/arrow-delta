@@ -29,30 +29,55 @@ module Arrow
     end
 
     # Storage format descriptor inside a Delta `MetadataAction`.
+    #
+    # ```
+    # fmt = Arrow::Delta::Format.new("parquet", {"compression" => "zstd"})
+    # fmt.provider # => "parquet"
+    # ```
     struct Format
+      # Storage format provider name (typically `"parquet"`).
       getter provider : String
+
+      # Key-value format options stored alongside the provider.
       getter options : Hash(String, String)
 
+      # Creates a `Format` descriptor with the given `provider` and `options`.
       def initialize(
         @provider : String = "parquet",
         @options : Hash(String, String) = {} of String => String,
       )
       end
 
+      # Returns `true` if `other` has the same `#provider` and `#options`.
       def ==(other : Format) : Bool
         @provider == other.provider && @options == other.options
       end
     end
 
-    # Pointer file stored at `_delta_log/_last_checkpoint`.
+    # Pointer file stored at `_delta_log/_last_checkpoint` identifying the most
+    # recent Parquet checkpoint version and action count.
+    #
+    # ```
+    # lc = Arrow::Delta::LastCheckpoint.new(version: 10_i64, size: 42_i64)
+    # parsed = Arrow::Delta::LastCheckpoint.parse(lc.to_json)
+    # parsed.try(&.version) # => 10_i64
+    # ```
     struct LastCheckpoint
+      # Delta transaction log version materialized by the checkpoint.
       getter version : Int64
+
+      # Total number of actions recorded in the checkpoint.
       getter size : Int64
+
+      # Optional number of multi-part checkpoint files (`nil` for single-file checkpoints).
       getter parts : Int32?
 
+      # Creates a new `LastCheckpoint` descriptor for `version`, action count `size`,
+      # and optional multi-part file count `parts`.
       def initialize(@version : Int64, @size : Int64, @parts : Int32? = nil)
       end
 
+      # Serializes this pointer into the JSON format written to `_delta_log/_last_checkpoint`.
       def to_json : String
         JSON.build do |json|
           json.object do
@@ -65,6 +90,8 @@ module Arrow
         end
       end
 
+      # Parses the JSON contents of `_delta_log/_last_checkpoint`.
+      # Returns `nil` if `raw` is invalid JSON or lacks required `version`/`size` fields.
       def self.parse(raw : String) : LastCheckpoint?
         parser = JSON::PullParser.new(raw)
         return nil unless parser.kind.begin_object?
@@ -92,10 +119,30 @@ module Arrow
 
     # Base class for Delta Lake transaction log actions (`protocol`, `metaData`,
     # `add`, `remove`, `commitInfo`).
+    #
+    # ```
+    # action = Arrow::Delta::ProtocolAction.new(1, 2)
+    # line = action.to_json_line
+    # decoded = Arrow::Delta::DeltaAction.parse_line(line)
+    # decoded.try(&.action_type) # => "protocol"
+    # ```
     abstract class DeltaAction
+      # Returns the Delta log JSON envelope key for this action
+      # (`"protocol"`, `"metaData"`, `"add"`, `"remove"`, or `"commitInfo"`).
       abstract def action_type : String
+
+      # Serializes this action as a single-line NDJSON object suitable for
+      # writing into a Delta commit file (`_delta_log/00000000000000000000.json`).
       abstract def to_json_line : String
 
+      # Parses a single NDJSON line from a Delta commit file into a concrete
+      # `DeltaAction` subclass. Returns `nil` for blank lines or unrecognized
+      # auxiliary actions (such as `txn` or `cdc`). Raises `Error` on invalid JSON.
+      #
+      # ```
+      # action = Arrow::Delta::DeltaAction.parse_line(%({"protocol":{"minReaderVersion":1,"minWriterVersion":2}}))
+      # action.is_a?(Arrow::Delta::ProtocolAction) # => true
+      # ```
       def self.parse_line(line : String) : DeltaAction?
         parse_line_bytes(line.to_slice, skip_commit_info: false)
       end
@@ -587,23 +634,35 @@ module Arrow
       end
     end
 
-    # Delta `protocol` action specifying minimum reader/writer versions.
+    # Delta `protocol` action specifying minimum reader and writer protocol versions.
+    #
+    # ```
+    # proto = Arrow::Delta::ProtocolAction.new(min_reader_version: 1, min_writer_version: 2)
+    # proto.to_json_line
+    # ```
     class ProtocolAction < DeltaAction
+      # Minimum Delta Lake reader protocol version required to read this table.
       getter min_reader_version : Int32
+
+      # Minimum Delta Lake writer protocol version required to write to this table.
       getter min_writer_version : Int32
 
+      # Creates a `ProtocolAction` with `min_reader_version` and `min_writer_version`.
       def initialize(@min_reader_version : Int32 = 1, @min_writer_version : Int32 = 2)
       end
 
+      # Returns `"protocol"`.
       def action_type : String
         "protocol"
       end
 
+      # Returns `true` if `other` specifies identical reader and writer versions.
       def ==(other : ProtocolAction) : Bool
         @min_reader_version == other.min_reader_version &&
           @min_writer_version == other.min_writer_version
       end
 
+      # Serializes this protocol action to a single NDJSON line.
       def to_json_line : String
         JSON.build do |json|
           json.object do
@@ -618,17 +677,40 @@ module Arrow
       end
     end
 
-    # Delta `metaData` action storing table ID, Spark StructType `schema_string`, and format.
+    # Delta `metaData` action storing table ID, Spark StructType `schema_string`,
+    # storage format, partition columns, and table configuration properties.
+    #
+    # ```
+    # schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
+    # meta = Arrow::Delta::MetadataAction.from_schema(schema, name: "events", partition_columns: ["dt"])
+    # meta.schema.field_names # => ["id"]
+    # ```
     class MetadataAction < DeltaAction
+      # Unique UUID identifying the Delta table.
       getter id : String
+
+      # Spark StructType JSON representation of the table schema (`schemaString`).
       getter schema_string : String
+
+      # Storage format descriptor (defaults to Parquet).
       getter format : Format
+
+      # Optional user-assigned table name.
       getter name : String?
+
+      # Optional human-readable table description.
       getter description : String?
+
+      # Ordered list of column names used to partition data files.
       getter partition_columns : Array(String)
+
+      # Table-level Delta configuration key-value properties.
       getter configuration : Hash(String, String)
+
+      # Table creation timestamp in Unix epoch milliseconds, if recorded.
       getter created_time : Int64?
 
+      # Creates a `MetadataAction` from raw Delta metadata fields.
       def initialize(
         @id : String = UUID.random.to_s,
         @schema_string : String = "",
@@ -641,10 +723,16 @@ module Arrow
       )
       end
 
+      # Returns `"metaData"`.
       def action_type : String
         "metaData"
       end
 
+      # Builds a `MetadataAction` by encoding `schema` via `DeltaSchemaCodec.to_delta_json`.
+      #
+      # ```
+      # meta = Arrow::Delta::MetadataAction.from_schema(schema, name: "orders")
+      # ```
       def self.from_schema(
         schema : Arrow::Schema,
         id : String = UUID.random.to_s,
@@ -665,10 +753,12 @@ module Arrow
         )
       end
 
+      # Decodes `#schema_string` into an `Arrow::Schema` via `DeltaSchemaCodec.from_delta_json`.
       def schema : Arrow::Schema
         DeltaSchemaCodec.from_delta_json(@schema_string)
       end
 
+      # Serializes this metadata action to a single NDJSON line.
       def to_json_line : String
         JSON.build do |json|
           json.object do
@@ -713,14 +803,36 @@ module Arrow
     end
 
     # Delta `add` action registering a Parquet data file in the table snapshot.
+    #
+    # ```
+    # add = Arrow::Delta::AddAction.new(
+    #   path: "region=us-east/part-00001.parquet",
+    #   size: 4096_i64,
+    #   partition_values: {"region" => "us-east"} of String => String?,
+    # )
+    # add.to_json_line
+    # ```
     class AddAction < DeltaAction
+      # Relative path of the Parquet data file under the table root.
       getter path : String
+
+      # Size of the Parquet data file in bytes.
       getter size : Int64
+
+      # Last modification timestamp in Unix epoch milliseconds.
       getter modification_time : Int64
+
+      # Returns `true` if adding this file represents a logical data change
+      # (as opposed to a pure physical reorganization such as compaction).
       getter? data_change : Bool
+
+      # Partition column name-to-value map (`nil` denotes a SQL `NULL` partition value).
       getter partition_values : PartitionValues
+
+      # Optional JSON-encoded `DeltaFileStats` payload (`numRecords`, `minValues`, `maxValues`, `nullCount`).
       getter stats : String?
 
+      # Creates a new `AddAction` registering a Parquet file at `path` with byte `size`.
       def initialize(
         @path : String,
         @size : Int64,
@@ -732,10 +844,12 @@ module Arrow
         @partition_values = Delta.normalize_partition_values(partition_values)
       end
 
+      # Returns `"add"`.
       def action_type : String
         "add"
       end
 
+      # Serializes this `add` action to a single NDJSON line.
       def to_json_line : String
         JSON.build do |json|
           json.object do
@@ -761,11 +875,22 @@ module Arrow
     end
 
     # Delta `remove` action tombstoning an existing Parquet data file.
+    #
+    # ```
+    # remove = Arrow::Delta::RemoveAction.new(path: "part-00000.parquet")
+    # remove.to_json_line
+    # ```
     class RemoveAction < DeltaAction
+      # Relative path of the tombstoned Parquet data file under the table root.
       getter path : String
+
+      # Deletion timestamp in Unix epoch milliseconds (used by `DeltaLog#vacuum`).
       getter deletion_timestamp : Int64
+
+      # Returns `true` if removing this file represents a logical data change.
       getter? data_change : Bool
 
+      # Creates a new `RemoveAction` tombstoning `path`.
       def initialize(
         @path : String,
         @deletion_timestamp : Int64 = Time.utc.to_unix_ms,
@@ -773,10 +898,12 @@ module Arrow
       )
       end
 
+      # Returns `"remove"`.
       def action_type : String
         "remove"
       end
 
+      # Serializes this `remove` action to a single NDJSON line.
       def to_json_line : String
         JSON.build do |json|
           json.object do
@@ -793,16 +920,42 @@ module Arrow
     end
 
     # Delta `commitInfo` action recording provenance metadata for a commit.
+    #
+    # ```
+    # info = Arrow::Delta::CommitInfo.new(
+    #   operation: "WRITE",
+    #   operation_parameters: {"mode" => "Append"},
+    #   read_version: 0_i64,
+    #   is_blind_append: true,
+    # )
+    # info.to_json_line
+    # ```
     class CommitInfo < DeltaAction
+      # High-level Delta operation name (e.g., `"CREATE TABLE"`, `"WRITE"`, `"DELETE"`).
       getter operation : String
+
+      # Commit timestamp in Unix epoch milliseconds.
       getter timestamp : Int64
+
+      # Operation-specific parameter key-value map (e.g., `{"mode" => "Append"}`).
       getter operation_parameters : Hash(String, String)
+
+      # Table version read as the baseline for this commit, if any.
       getter read_version : Int64?
+
+      # Transaction isolation level recorded for the commit (defaults to `"Serializable"`).
       getter isolation_level : String?
+
+      # Whether this commit appended files without reading prior data, if known.
       getter is_blind_append : Bool?
+
+      # Engine identifier string (defaults to `"arrow-delta/#{VERSION}"`).
       getter engine_info : String?
+
+      # Optional operation metrics key-value map recorded for the commit.
       getter operation_metrics : Hash(String, String)
 
+      # Creates a new `CommitInfo` action describing `operation` and its provenance.
       def initialize(
         @operation : String,
         @timestamp : Int64 = Time.utc.to_unix_ms,
@@ -815,10 +968,12 @@ module Arrow
       )
       end
 
+      # Returns `"commitInfo"`.
       def action_type : String
         "commitInfo"
       end
 
+      # Serializes this `commitInfo` action to a single NDJSON line.
       def to_json_line : String
         JSON.build do |json|
           json.object do
