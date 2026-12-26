@@ -1,5 +1,5 @@
 name: arrow-delta
-version: 1.0.1
+version: 1.0.2
 authors:
   - Stephen Belanger
 
@@ -12,28 +12,28 @@ description: |
 dependencies:
   arrow-array:
     github: arrow-cr/arrow-array
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-select:
     github: arrow-cr/arrow-select
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-predicate:
     github: arrow-cr/arrow-predicate
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-stats:
     github: arrow-cr/arrow-stats
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-parquet:
     github: arrow-cr/arrow-parquet
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-row:
     github: arrow-cr/arrow-row
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-variant:
     github: arrow-cr/arrow-variant
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-dataset:
     github: arrow-cr/arrow-dataset
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   object-store:
     github: object-store-cr/object-store
     version: ~> 1.0.0
