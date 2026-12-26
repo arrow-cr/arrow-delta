@@ -1,5 +1,5 @@
 name: arrow-delta
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
@@ -24,6 +24,12 @@ dependencies:
     version: ~> 1.0.0
   arrow-parquet:
     github: arrow-cr/arrow-parquet
+    version: ~> 1.0.0
+  arrow-row:
+    github: arrow-cr/arrow-row
+    version: ~> 1.0.0
+  arrow-variant:
+    github: arrow-cr/arrow-variant
     version: ~> 1.0.0
   arrow-dataset:
     github: arrow-cr/arrow-dataset

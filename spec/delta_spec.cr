@@ -176,7 +176,7 @@ describe Arrow::Delta do
       Arrow::Delta::DeltaSchemaCodec.from_delta_json("not-json")
     end
     expect_raises(Arrow::UnsupportedError) do
-      Arrow::Delta::DeltaSchemaCodec.from_delta_json(%({"type":"struct","fields":[{"name":"x","type":"decimal(10,2)","nullable":true}]}))
+      Arrow::Delta::DeltaSchemaCodec.from_delta_json(%({"type":"struct","fields":[{"name":"x","type":"decimal(50,2)","nullable":true}]}))
     end
   end
 
@@ -484,7 +484,7 @@ describe Arrow::Delta do
 
         lc = log.checkpoint(pool: pool)
         lc.version.should eq(2_i64)
-        lc.size.should eq(3_i64) # protocol + metaData + 1 active add
+        lc.size.should eq(4_i64) # protocol + metaData + 1 unexpired tombstone + 1 active add
         store.exists?(log.checkpoint_path(2_i64)).should be_true
         store.exists?(log.last_checkpoint_path).should be_true
         log.read_last_checkpoint.should eq(lc)
@@ -1185,8 +1185,7 @@ describe Arrow::Delta do
         # Cancellation token halts scan cleanly with zero leaks
         cancel = Arrow::CancellationToken.new
         cancel.cancel
-        cancelled_batches = table.read_batches(pool: pool, cancellation: cancel)
-        cancelled_batches.should be_empty
+        expect_raises(Arrow::CancelledError) { table.read_batches(pool: pool, cancellation: cancel) }
 
         # Verify uncached raw-stats byte scanner fast path still prunes accurately
         raw_add = delta_tbl.active_files[0]

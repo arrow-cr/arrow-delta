@@ -24,7 +24,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libzstd-dev libssl-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libzstd-dev libssl-dev zlib1g-dev pkg-config
 
       - name: Install native dependencies (macOS)
         if: runner.os == 'macOS'
@@ -56,3 +56,6 @@ jobs:
 
       - name: Run crystal spec (-Dexecution_context)
         run: crystal spec -Dexecution_context --verbose
+
+      - name: Run crystal spec (--release)
+        run: crystal spec --release --verbose

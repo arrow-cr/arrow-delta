@@ -4,14 +4,35 @@ require "arrow-predicate"
 require "arrow-stats"
 require "arrow-parquet"
 require "arrow-dataset"
+require "arrow-variant"
 require "object-store"
 
 require "./arrow/delta/errors"
 require "./arrow/delta/schema_codec"
 require "./arrow/delta/actions"
 require "./arrow/delta/stats"
+require "./arrow/delta/deletion_vector"
+require "./arrow/delta/protocol"
+require "./arrow/delta/partitioning"
+require "./arrow/delta/checkpoint_codec"
+require "./arrow/delta/sql_binder"
+require "./arrow/delta/sql_nested"
+require "./arrow/delta/table_schema"
+require "./arrow/delta/nested_columns"
+require "./arrow/delta/held_types"
+require "./arrow/delta/column_layout"
+require "./arrow/delta/file_scan"
 require "./arrow/delta/log"
 require "./arrow/delta/reader"
+require "./arrow/delta/table_writer"
+require "./arrow/delta/transaction"
+require "./arrow/delta/alteration"
+require "./arrow/delta/clustering"
+require "./arrow/delta/row_changes"
+require "./arrow/delta/merge"
+require "./arrow/delta/maintenance"
+require "./arrow/delta/change_feed"
+require "./arrow/delta/table_changes"
 
 # Top-level namespace for Apache Arrow Crystal libraries.
 module Arrow
@@ -48,6 +69,6 @@ module Arrow
   # ```
   module Delta
     # Semantic version string of the `arrow-delta` shard.
-    VERSION = "1.0.0"
+    VERSION = "1.0.1"
   end
 end
